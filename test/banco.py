@@ -426,6 +426,68 @@ def wifi(c: Centralina) -> None:
     c.imposta("Prova rampa", 0)
 
 
+def telegram(c: Centralina) -> None:
+    """Comandi dalla chat. Solo con la finta centralina (POST /finta/telegram): sul vero si provano a mano."""
+    def inviati() -> dict:
+        try:
+            with c.opener.open(c.base + "/finta/telegram", timeout=5) as r:
+                return json.loads(r.read().decode())
+        except (OSError, ValueError):
+            return {"n": -1, "ultimi": []}
+
+    if inviati()["n"] < 0:
+        print("   (saltato: serve la finta centralina; sulla centralina vera vedi le prove a mano del README)")
+        return
+
+    def scrivi(testo: str, **arg) -> str:
+        """Scrive nella chat e aspetta la risposta (stringa vuota se non arriva)."""
+        n = inviati()["n"]
+        c._post("finta", "telegram", "", testo=testo, **arg)
+        ok, _ = c.attendi(lambda: inviati()["n"] > n, 12)
+        return inviati()["ultimi"][-1] if ok else ""
+
+    prepara(c, vel=1, temp=18, modo="Automatico")
+    r = scrivi("stato")
+    E.verifica("«stato» → risposta con la temperatura", "In casa 18,0 °C" in r, r.split("\n")[1] if "\n" in r else r)
+    r = scrivi("accendi 21")
+    ok, _ = c.attendi(lambda: c.val("select/Modalità") == "Manuale" and c.numero("Manuale") == 21
+                      and c.stato().get("c") == 1, 4)
+    E.verifica("«accendi 21» → Manuale 21 °C, caldaia accesa, salvato come dalla pagina", ok)
+    E.verifica("…e la risposta lo conferma", "Fatto: Manuale" in r and "Manuale 21,0 °C" in r, r.split("\n")[0])
+    scrivi("22,5")
+    E.verifica("«22,5» in Manuale → cambia la temperatura manuale", c.attendi(lambda: c.numero("Manuale") == 22.5, 4)[0])
+    scrivi("🕒 Auto")
+    E.verifica("pulsante «🕒 Auto» → Automatico", c.attendi(lambda: c.val("select/Modalità") == "Automatico", 4)[0])
+    scrivi("21")
+    E.verifica("«21» in Automatico → 21 °C per un'ora",
+               c.attendi(lambda: c.stato().get("f") == "temp" and c.stato().get("r") == 21.0, 4)[0])
+    scrivi("⛔ Spento")
+    E.verifica("pulsante «⛔ Spento» → Spento, caldaia spenta",
+               c.attendi(lambda: c.val("select/Modalità") == "Spento" and c.stato().get("c") == 0, 4)[0])
+    r = scrivi("è acceso?")
+    E.verifica("«è acceso?» è una domanda: risponde e non cambia nulla",
+               c.val("select/Modalità") == "Spento" and "⛔ Spento" in r, r.split("\n")[0])
+    tg = lambda: json.loads(c.val("text_sensor/Telegram") or "{}")
+    z = tg().get("z", 0)
+    n = inviati()["n"]
+    c._post("finta", "telegram", "", testo="accendi", chat="999")
+    ok, _ = c.attendi(lambda: tg().get("z", 0) > z, 6)
+    time.sleep(6)
+    dopo = inviati()
+    nuovi = dopo["ultimi"][len(dopo["ultimi"]) - (dopo["n"] - n):] if dopo["n"] > n else []
+    # possono partire avvisi rimasti in coda (limite di 6 all'ora), mai una risposta al comando
+    E.verifica("«accendi» da un'altra chat → ignorato, senza risposta",
+               ok and c.val("select/Modalità") == "Spento" and not any("Fatto" in m for m in nuovi),
+               "; ".join(nuovi))
+    r = scrivi("accendi", ritardo="400")
+    E.verifica("comando arrivato dopo 5 minuti → non eseguito, lo dice",
+               c.val("select/Modalità") == "Spento" and "dopo più di 5 minuti" in r)
+    r = scrivi("accendi 40")
+    E.verifica("«accendi 40» → fuori limiti, non cambia nulla",
+               c.val("select/Modalità") == "Spento" and "da 5 a 30" in r)
+    c.imposta("Manuale", STANDARD["Manuale"])
+
+
 def riavvio(c: Centralina) -> None:
     """Riavvio: impostazioni conservate, iniezioni azzerate, si riparte da relè aperto."""
     prepara(c, vel=1, temp=18)
@@ -453,7 +515,7 @@ def riavvio(c: Centralina) -> None:
     c.imposta("Giorno", STANDARD["Giorno"])
 
 
-SCENARI = {"isteresi": isteresi, "programma": programma, "temporanea": temporanea, "muto": muto,
+SCENARI = {"isteresi": isteresi, "telegram": telegram, "programma": programma, "temporanea": temporanea, "muto": muto,
            "fuori_scala": fuori_scala, "tempo_massimo": tempo_massimo, "vacanza": vacanza,
            "senza_ora": senza_ora, "wifi": wifi, "riavvio": riavvio}
 

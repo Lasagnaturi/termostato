@@ -82,11 +82,11 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 
 - `firmware/termostato.yaml` (ESPHome 2026.11, ESP-IDF, `esp32-c3-devkitm-1`) + `firmware/termostato_logica.h`:
   tutta la logica (programma, temporanea, vacanza, isteresi, sicurezze, stato, storico) è nel `.h`,
-  senza dipendenze da ESPHome, provata da `test/test_logica.cpp` (133 verifiche). Lo YAML collega solo
+  senza dipendenze da ESPHome, provata da `test/test_logica.cpp` (216 verifiche). Lo YAML collega solo
   sensori, relè ed entità. Ogni modifica alla logica passa prima dalle prove.
 - Oggetti della logica (`g_logica`, `g_storico`, `g_ultima`, `g_notifiche`, `modo_da_testo`) in `firmware/termostato_globali.h`,
   non in `globals:`: ESPHome dichiara i globals prima di includere i nostri file.
-- Compilato il 3/12/2026: RAM 44,1 %, flash 79,4 % della partizione (1,8 MB; HTTPS per Telegram ≈ +115 KB),
+- Compilato il 3/12/2026: RAM 44,2 %, flash 80,4 % della partizione (1,8 MB; HTTPS per Telegram ≈ +115 KB),
   nessun avviso sul nostro codice.
 - `safe_mode` c'è già: ESPHome lo aggiunge con `ota:` (10 avvii falliti di fila → solo Wi-Fi + OTA per 5 min).
   Da verificare sul banco (pulsante «Prova safe mode») che in safe mode GPIO4 libero lasci il relè aperto.
@@ -101,9 +101,10 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   text **Programma**; datetime **Fine vacanza**; number **Temporanea** (non salvato), **Giorno**,
   **Ridotta**, **Notte**, **Manuale**, **Temperatura vacanza**, **Differenziale**, **Tempo massimo acceso**,
   **Termometro muto dopo**, **Temperatura senza ora**; button **Riprendi programma**;
-  switch **Notifiche Telegram**; button **Messaggio di prova Telegram** (non «Prova …»: la pagina tratta
+  switch **Notifiche Telegram** e **Comandi da Telegram**; button **Messaggio di prova Telegram** (non «Prova …»: la pagina tratta
   ogni entità «Prova …» come firmware di banco); text_sensor **Stato**, **Storico** e **Telegram**; sensori Temperatura, Umidità, Batteria termometro,
-  Segnale termometro, Segnale Wi-Fi, In funzione da, Memoria libera, Caldaia accesa oggi (s);
+  Segnale termometro, Segnale Wi-Fi, In funzione da, Memoria libera, Blocco libero più grande,
+  Caldaia accesa oggi (s);
   binary_sensor Caldaia accesa; Indirizzo IP, Rete Wi-Fi, Versione.
 - **Stato** (JSON): `{"m":"auto|manuale|spento|vacanza","f":"prog|temp|manuale|vacanza|riserva|","l":"G|R|N|",
   "r":20.5|null,"g":"|muto|scala|maxon","c":0|1,"tr":<secondi rimasti della temporanea>,
@@ -130,11 +131,39 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   timeout 4 s). Log di `http_request` a `NONE`: in caso di errore stamperebbe l'URL con il token.
 - `telegram_token` / `telegram_chat_id` in `secrets.yaml` via `substitutions`; vuoti = non configurate.
 - **Telegram** (JSON): `{"a":attive,"k":configurate,"q":in coda,"n":inviati,"e":ultimo errore (0, HTTP,
-  -1 rete, -2 nessuna risposta),"r":secondi al prossimo tentativo,"u":"ultimo avviso deciso"}`.
+  -1 rete, -2 nessuna risposta),"r":secondi al prossimo tentativo,"u":"ultimo avviso deciso",
+  "c":"ultimo comando ricevuto","z":messaggi da chat sconosciute ignorati}`.
   La pagina lo mostra in Impostazioni; `banco.py` lo usa per verificare gli avvisi (anche senza token).
 - Finta centralina: notifiche «configurate» finte, i messaggi si stampano nel terminale.
 - Da verificare sul vero: quanto si ferma il loop durante un invio fallito (linea morta), memoria libera
   durante l'handshake TLS, primo messaggio vero.
+
+## Comandi da Telegram (3/12/2026)
+
+- La centralina chiede `getUpdates` (limit 1, timeout 0, solo `message`) ogni 20 s, 2 s dopo un messaggio
+  arrivato, dopo errori 40 s → 120 s al massimo (< 5 min di validità). Nessuna porta aperta, nessun webhook.
+  Una sola connessione HTTPS alla volta: niente ascolto mentre un invio è in viaggio e viceversa
+  (interval di 2 s per entrambi). `offset` −1 all'avvio: dei messaggi arretrati solo l'ultimo.
+- Risposta illeggibile o troncata (buffer 3 kB): `cerca_update_id` trova almeno l'id e si passa oltre.
+- Comandi accettati SOLO dalla chat di `telegram_chat_id` (id a 64 bit), non da bot; agli altri nessuna
+  risposta, contati in `z`. Comando più vecchio di 5 min (centralina senza Internet) → non eseguito, lo dice.
+- `capisci()` (parole intere, minuscole; emoji e accenti ignorati; virgola decimale; 5…30 °C a passi di 0,5):
+  spegni/spento/off/stop → Spento; auto/automatico/programma → Automatico; accendi/manuale/on [+ numero]
+  → Manuale (con la temperatura); stato/temperatura/caldaia/acceso → stato; start/aiuto/comandi → aiuto;
+  numero da solo → in Automatico temporanea di 1 ora, in Manuale cambia la temperatura manuale, in Spento o
+  Vacanza spiega cosa scrivere. **Un messaggio con «?» è sempre una domanda: non comanda mai.**
+  Con una negazione (non/no/niente/mai) nessun comando: «non accendere» → «non ho capito»; «temperatura»
+  da sola = stato, con un numero = cambia la temperatura. «Arrivato tardi» detto una volta sola finché non
+  arriva un comando valido; riattivando «Comandi da Telegram» conta, come
+  all'avvio, solo l'ultimo messaggio scritto nel frattempo (se ha meno di 5 minuti).
+- Esecuzione nello YAML attraverso le entità (`make_call` su Manuale/Temporanea, poi Modalità): salvato,
+  visibile in pagina, stesse sicurezze. Risposta dopo `regola` (stato vero, perché la caldaia è spenta).
+- Risposte: davanti alla coda, anche con gli avvisi spenti, fuori dal limite di 6 all'ora. Ogni messaggio
+  porta la tastiera fissa 🔥 Accendi · 🕒 Auto · ⛔ Spento · 🌡️ Stato (solo con i comandi attivi).
+- Finta centralina: `POST /finta/telegram` (testo, chat, ritardo) = messaggio scritto nella chat;
+  `GET /finta/telegram` = messaggi «mandati». Scenario di banco `telegram` (12 verifiche, saltato sul vero).
+- Da verificare sul vero: primo comando, tempi di risposta, «Blocco libero più grande» stabile in 24–48 h
+  (migliaia di handshake TLS al giorno possono frammentare la memoria).
 - **Storico**: `300;<epoch ultimo punto o 0>;` + 4 caratteri base64url per punto (vedi `Storico` nel `.h`).
 
 ## Collegamento pagina ↔ ESPHome (3/12/2026)
@@ -183,8 +212,8 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   sia scollegato. Durata ~4 min con la finta (Wi-Fi 20 s), ~6 min sul banco (Wi-Fi 2 min).
 - Provato il 3/12/2026 sulla finta centralina: 71 verifiche passate; inserendo uno alla volta tre errori
   nella logica (muto, tempo massimo, differenziale) gli scenari falliscono. Con le notifiche: 77 verifiche
-  (avvisi muto, ritorno, valore impossibile, tempo massimo, vacanza, avvio). Firmware di banco compilato
-  (RAM 44,6 %, flash 81,5 %). Sul banco vero con Telegram configurato gli scenari mandano messaggi veri
+  (avvisi muto, ritorno, valore impossibile, tempo massimo, vacanza, avvio); con i comandi da Telegram
+  89 verifiche in 11 scenari. Firmware di banco compilato (RAM 44,7 %, flash 82,6 %). Sul banco vero con Telegram configurato gli scenari mandano messaggi veri
   (max 6 all'ora, gli altri aspettano): spegnere «Notifiche Telegram» se non si vogliono.
 - Da vedere sul vero: l'impostazione cambiata un attimo prima del riavvio resta? (ESPHome salva in flash
   ogni minuto; il riavvio da pulsante dovrebbe salvare prima). Togliendo la corrente invece può perdersi.

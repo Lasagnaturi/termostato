@@ -62,6 +62,9 @@ PROVA_NUMERI = {  # come firmware/banco.yaml
 
 
 PILA = 86  # batteria del termometro finto (%)
+CHAT = 12345  # chat «mia» della finta centralina (POST /finta/telegram usa questa se non se ne dà un'altra)
+AZIONI = ["niente", "stato", "aiuto", "accendi", "automatico", "spento", "temporanea", "manuale_t",
+          "non_ora", "fuori_limiti", "non_capito"]  # come termo::Azione
 
 
 def decimali(passo: float) -> int:
@@ -112,6 +115,10 @@ class Centralina:
         self.riavvio_a = 0.0
         self.ponte: Ponte | None = None
         self.tg_attive = True             # switch Notifiche Telegram (salvato)
+        self.tg_comandi = True            # switch Comandi da Telegram (salvato)
+        self.tg_arrivo: list[dict] = []   # messaggi «scritti nella chat», presi al prossimo giro
+        self.tg_inviati: list[str] = []   # messaggi «mandati a Telegram» (GET /finta/telegram)
+        self.tg_n = 0
         self.tg_motivo = "è tornata la corrente"
         self._avvio()
         self._storico_finto()
@@ -131,6 +138,7 @@ class Centralina:
         self.ponte(f"modo {MODI.index(self.modo)}")
         # notifiche: finte ma «configurate»; i messaggi si stampano invece di andare a Telegram
         self.ponte("tg_conf 1")
+        self.ponte(f"tg_chat {CHAT}")
         self.ponte(f"tg_attive {int(self.tg_attive)}")
         self.ponte(f"tg_avvio {self.tg_motivo}")
         self.tg_motivo = "riavvio comandato o aggiornamento"
@@ -274,6 +282,8 @@ class Centralina:
         numero("Temporanea", self.ultimo.get("r") if self.tmp_attiva else None, 0.5)
         s["button/Riprendi programma"] = {}
         binario("switch", "Notifiche Telegram", self.tg_attive)
+        binario("switch", "Comandi da Telegram", self.tg_comandi)
+        sensore("Blocco libero più grande", 96000 + random.randint(-1000, 1000), 0, "B")
         s["button/Messaggio di prova Telegram"] = {}
         testo("text_sensor", "Telegram", self.ponte(f"tg_stato {self.millis()}"))
         if self.banco:
@@ -339,14 +349,42 @@ class Centralina:
                 if self.conta % 5 == 0 and not self.offline():  # come l'interval di 5 s del firmware
                     m = self.ponte(f"tg_invia {self.millis()}")
                     if m != "-":
-                        print("[Telegram] " + m.replace("\\n", "\n    "), flush=True)
+                        m = m.replace("\\n", "\n")
+                        print("[Telegram] " + m.replace("\n", "\n    "), flush=True)
+                        self.tg_inviati = (self.tg_inviati + [m])[-30:]
+                        self.tg_n += 1
                         self.ponte(f"tg_esito 1 {self.millis()} 200")
+                if self.tg_comandi and self.tg_arrivo and not self.offline():  # come getUpdates
+                    self.tg_comando(self.tg_arrivo.pop(0))
                 if time.monotonic() - ultimo_storico >= PASSO_STORICO:
                     ultimo_storico = time.monotonic()
                     self.punto_storico()
                 self.pubblica()
                 if self.conta % 10 == 0:
                     self.invia("ping", {"uptime": int(time.monotonic() - self.boot)})
+
+    # ------------------------------------------------------------ comandi da Telegram (come la lambda del firmware)
+    def tg_comando(self, msg: dict) -> None:
+        adesso = int(time.time())
+        r = self.ponte(f"tg_comando {msg['chat']} {int(msg['bot'])} {adesso - msg['ritardo']} {adesso} "
+                       + msg["testo"].replace("\n", " "))
+        print(f"[Telegram ←] {msg['testo']}  ({r})", flush=True)
+        if r in ("estraneo", "scaduto"):
+            return
+        codice, t = r.split(" ")
+        azione = AZIONI[int(codice)]
+        if azione in ("accendi", "manuale_t") and t != "nan":
+            self.num["Manuale"] = float(t)
+            self.ponte(f"imp manuale {t}")
+        if azione == "temporanea":
+            self.ponte(f"tmp {t} {self.ora_ms()}")
+        nuovo = {"accendi": "Manuale", "automatico": "Automatico", "spento": "Spento"}.get(azione)
+        if nuovo:
+            self.modo = nuovo
+            self.ponte(f"modo {MODI.index(nuovo)}")
+        self.regola()
+        self.ponte(f"tg_risposta {codice} {t}")
+        self.pubblica()
 
     # ------------------------------------------------------------ comandi
     def comando(self, dominio: str, nome: str, azione: str, arg: dict[str, str]) -> int:
@@ -361,6 +399,10 @@ class Centralina:
                     p.senza_ora = not p.senza_ora
                 elif nome == "scala":
                     p.temp_finta, p.t, p.t_ms = (not p.temp_finta), 99.0, self.ora_ms()
+                elif nome == "telegram":  # un messaggio «scritto nella chat»
+                    self.tg_arrivo.append({"testo": arg.get("testo", ""), "chat": int(arg.get("chat") or CHAT),
+                                           "bot": arg.get("bot") == "1", "ritardo": int(arg.get("ritardo") or 0)})
+                    return 200
                 else:
                     return 404
             elif dominio == "select" and nome == "Modalità" and azione == "set":
@@ -404,6 +446,10 @@ class Centralina:
                 self.ponte("annulla")
             elif dominio == "button" and nome == "Messaggio di prova Telegram" and azione == "press":
                 self.ponte("tg_prova")
+            elif dominio == "switch" and nome == "Comandi da Telegram":
+                if azione not in ("turn_on", "turn_off", "toggle"):
+                    return 404
+                self.tg_comandi = (not self.tg_comandi) if azione == "toggle" else azione == "turn_on"
             elif dominio == "switch" and nome == "Notifiche Telegram":
                 if azione not in ("turn_on", "turn_off", "toggle"):
                     return 404
@@ -478,6 +524,10 @@ class Gestore(BaseHTTPRequestHandler):
             return self._manda(200, (WEB / "termostato.js").read_bytes(), "text/javascript")
         if percorso == "/events":
             return self._eventi()
+        if percorso == "/finta/telegram":  # messaggi «mandati a Telegram», per le prove
+            with C.lock:
+                return self._manda(200, json.dumps({"n": C.tg_n, "ultimi": C.tg_inviati}, ensure_ascii=False).encode(),
+                                   "application/json")
         id_ = unquote(percorso.strip("/"))
         with C.lock:
             if id_ in C.stati:

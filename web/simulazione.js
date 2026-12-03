@@ -13,8 +13,8 @@ var s = {
   vacanza: { until: 0, temp: 12 },
   settings: { ist: 0.3, maxOn: 4, timeout: 5, riserva: 17 },
   fault: null,
-  tgOn: true, tg: { a: 1, k: 1, q: 0, n: 14, e: 0, r: 0, u: '21:00 · 📊 Oggi: caldaia accesa 3 h 05 min · minima 17,2 °C · massima 20,8 °C · media 19,6 °C · pila 86 %.' },
-  diag: { net: 'casa', wifi: -63, ip: '192.168.1.57', heap: 186000, uptime: 2 * 86400 + 5 * 3600, onToday: 2 * 3600 + 25 * 60, version: 'prototipo 0.1 (dati simulati)' }
+  tgOn: true, tgCmd: true, tg: { a: 1, k: 1, q: 0, n: 14, e: 0, r: 0, c: '18:12 · accendi 21', z: 0, u: '21:00 · 📊 Oggi: caldaia accesa 3 h 05 min · minima 17,2 °C · massima 20,8 °C · media 19,6 °C · pila 86 %.' },
+  diag: { net: 'casa', wifi: -63, ip: '192.168.1.57', heap: 186000, block: 94000, uptime: 2 * 86400 + 5 * 3600, onToday: 2 * 3600 + 25 * 60, version: 'prototipo 0.1 (dati simulati)' }
 };
 var flags = { muto: false, noTime: false, maxOn: false, off: false };
 var T = window.Termostato, STEP = 300;
@@ -87,6 +87,7 @@ function cmd(c, a) {
   else if (c === 'program') s.program = a;
   else if (c === 'vacation') { s.mode = 'vacanza'; s.vacanza = { until: a.until, temp: a.temp }; s.override = null; }
   else if (c === 'endVacation') s.mode = 'auto';
+  else if (c === 'tgCmd') s.tgCmd = a;
   else if (c === 'tg') { s.tgOn = a; s.tg.a = a ? 1 : 0; }
   else if (c === 'tgTest') { var d = new Date(now); s.tg.n++; s.tg.u = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2) + ' · 👋 Messaggio di prova dal termostato: le notifiche funzionano.'; }
   evaluate(); emit();

@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
 #include <string>
 
 namespace termo {
@@ -370,6 +372,22 @@ class Notifiche {
   void avvio(const char *motivo) { metti(std::string("🔄 Centralina avviata (") + motivo + ")."); }
   void prova() { metti("👋 Messaggio di prova dal termostato: le notifiche funzionano."); }
 
+  // Risposta a un comando: davanti alla coda, anche con gli avvisi spenti, fuori dal limite orario.
+  void rispondi(const std::string &testo) {
+    if (!configurate) return;
+    if (n_ == MAX_CODA) togli(n_ - 1), persi_++;
+    int pos = in_volo_ ? 1 : 0;
+    for (int i = n_; i > pos; i--) coda_[i] = coda_[i - 1], risp_[i] = risp_[i - 1];
+    coda_[pos] = testo, risp_[pos] = true;
+    n_++;
+  }
+  // Per la pagina: ultimo comando ricevuto e messaggi da chat sconosciute (ignorati).
+  void comando_ricevuto(const std::string &testo) {
+    comando_ = (minuto_ >= 0 ? orario(minuto_) + " · " : std::string()) + testo;
+  }
+  void estraneo() { estranei_++; }
+  bool in_volo() const { return in_volo_; }
+
   // Dopo ogni passo della regolazione. `prima` = modalità prima del passo; pila in % (NAN = ignota).
   void passo(const Termostato &t, const Uscita &u, const Ingressi &in, Modo prima, float pila) {
     const uint32_t ora = in.ora_ms;
@@ -435,15 +453,17 @@ class Notifiche {
 
   // Il firmware chiede il prossimo messaggio da mandare ADESSO (false = niente, o non ancora).
   bool da_inviare(uint32_t reale_ms, std::string &out) {
-    if (!attive_ || !configurate || n_ == 0) return false;
+    if (!configurate || n_ == 0) return false;
     if (in_volo_) {
       if (static_cast<uint32_t>(reale_ms - volo_da_) < RISPOSTA_MAX_MS) return false;
       esito(false, reale_ms, -2);
       if (n_ == 0) return false;
     }
+    if (!attive_ && !risp_[0]) return false;
     if (tentativi_ > 0 && static_cast<uint32_t>(reale_ms - riprova_da_) < attesa_ms()) return false;
-    if (invii_ultima_ora(reale_ms) >= MAX_ORA) return false;
+    if (!risp_[0] && invii_ultima_ora(reale_ms) >= MAX_ORA) return false;  // le risposte non aspettano
     out = coda_[0];
+    volo_risp_ = risp_[0];
     persi_detti_ = persi_;
     if (persi_) out += "\n(" + std::to_string(persi_) + " avvisi persi: troppi messaggi o rete assente)";
     in_volo_ = true;
@@ -457,18 +477,20 @@ class Notifiche {
     in_volo_ = false;
     codice_ = ok ? 0 : codice;
     if (ok) {
-      togli_primo();
+      togli(0);
       persi_ -= persi_detti_;  // quelli persi durante l'invio si diranno col prossimo
       tentativi_ = 0;
-      inv_[inv_i_] = reale_ms, inv_ok_[inv_i_] = true;
-      inv_i_ = (inv_i_ + 1) % MAX_ORA;
+      if (!volo_risp_) {  // solo gli avvisi contano per il limite orario
+        inv_[inv_i_] = reale_ms, inv_ok_[inv_i_] = true;
+        inv_i_ = (inv_i_ + 1) % MAX_ORA;
+      }
       inviati_++;
       return;
     }
     tentativi_++;
     riprova_da_ = reale_ms;
     if (tentativi_ >= TENTATIVI_MAX) {  // es. chat sbagliata: si scarta, l'attesa resta lunga
-      togli_primo();
+      togli(0);
       persi_++;
       tentativi_ = 5;
     }
@@ -486,7 +508,8 @@ class Notifiche {
   }
 
   // Per la pagina: {"a":attive,"k":configurate,"q":in coda,"n":inviati,"e":ultimo errore HTTP
-  // (0 = nessuno, -1 rete, -2 nessuna risposta),"r":secondi al prossimo tentativo,"u":"ultimo avviso"}
+  // (0 = nessuno, -1 rete, -2 nessuna risposta),"r":secondi al prossimo tentativo,"u":"ultimo avviso",
+  //  "c":"ultimo comando ricevuto","z":messaggi da chat sconosciute ignorati}
   std::string stato_json(uint32_t reale_ms) const {
     uint32_t r = 0;
     if (tentativi_ > 0 && n_ > 0) {
@@ -497,19 +520,26 @@ class Notifiche {
     std::snprintf(b, sizeof b, "{\"a\":%d,\"k\":%d,\"q\":%d,\"n\":%d,\"e\":%d,\"r\":%u,\"u\":\"", attive_ ? 1 : 0,
                   configurate ? 1 : 0, n_, inviati_, codice_, static_cast<unsigned>(r));
     std::string s = b;
-    size_t lim = ultimo_.size();
-    if (lim > 120) {  // tronca senza spezzare un carattere UTF-8
-      lim = 120;
-      while (lim > 0 && (static_cast<unsigned char>(ultimo_[lim]) & 0xC0) == 0x80) lim--;
+    testo_json(s, ultimo_, 120);
+    s += "\",\"c\":\"";
+    testo_json(s, comando_, 80);
+    return s + "\",\"z\":" + std::to_string(estranei_) + "}";
+  }
+
+  // Aggiunge `t` a una stringa JSON (virgolette già aperte): escape e taglio senza spezzare l'UTF-8.
+  static void testo_json(std::string &s, const std::string &t, size_t lim) {
+    if (t.size() > lim) {
+      while (lim > 0 && (static_cast<unsigned char>(t[lim]) & 0xC0) == 0x80) lim--;
+    } else {
+      lim = t.size();
     }
     for (size_t i = 0; i < lim; i++) {
-      char c = ultimo_[i];
+      char c = t[i];
       if (c == '"' || c == '\\') s += '\\', s += c;
       else if (c == '\n') s += "\\n";
       else if (static_cast<unsigned char>(c) < 0x20) s += ' ';
       else s += c;
     }
-    return s + "\"}";
   }
 
   // Testi con la virgola decimale, come in pagina.
@@ -565,17 +595,14 @@ class Notifiche {
   void metti(const std::string &testo) {
     ultimo_ = minuto_ >= 0 ? orario(minuto_) + " · " + testo : testo;
     if (!attive_ || !configurate) return;
-    if (n_ == MAX_CODA) {  // piena: si perde il più vecchio, ma non quello in viaggio
-      int via = in_volo_ ? 1 : 0;
-      for (int i = via; i + 1 < n_; i++) coda_[i] = coda_[i + 1];
-      n_--;
-      persi_++;
-    }
-    coda_[n_++] = ultimo_;
+    if (n_ == MAX_CODA) togli(in_volo_ ? 1 : 0), persi_++;  // piena: via il più vecchio non in viaggio
+    coda_[n_] = ultimo_, risp_[n_] = false;
+    n_++;
   }
-  void togli_primo() {
-    for (int i = 0; i + 1 < n_; i++) coda_[i] = coda_[i + 1];
-    if (n_ > 0) n_--;
+  void togli(int i) {
+    if (i < 0 || i >= n_) return;
+    for (; i + 1 < n_; i++) coda_[i] = coda_[i + 1], risp_[i] = risp_[i + 1];
+    n_--;
   }
   uint32_t attesa_ms() const {
     static const uint32_t s[] = {60, 120, 300, 900, 1800};
@@ -607,6 +634,10 @@ class Notifiche {
   double somma_ = 0, peso_ = 0;
   // coda e invii (tempo reale)
   std::string coda_[MAX_CODA];
+  bool risp_[MAX_CODA] = {};  // risposta a un comando (non un avviso)
+  bool volo_risp_ = false;
+  std::string comando_;
+  int estranei_ = 0;
   int n_ = 0, persi_ = 0, persi_detti_ = 0, tentativi_ = 0, inviati_ = 0, codice_ = 0;
   bool in_volo_ = false;
   uint32_t volo_da_ = 0, riprova_da_ = 0;
@@ -614,6 +645,235 @@ class Notifiche {
   bool inv_ok_[MAX_ORA] = {};
   int inv_i_ = 0;
   std::string ultimo_;
+};
+
+// ---------------------------------------------------------------- comandi da Telegram
+// La centralina chiede a Telegram i messaggi nuovi (getUpdates) ogni 20 s: nessuna porta aperta.
+// Qui: chi può comandare, comandi scaduti, lettura del testo, risposte, ritmo delle richieste.
+// I comandi passano poi dalle STESSE entità della pagina (salvate, con le stesse sicurezze).
+enum class Azione : uint8_t {
+  NIENTE, STATO, AIUTO, ACCENDI, AUTOMATICO, SPENTO,
+  TEMPORANEA,    // numero in Automatico: vale un'ora
+  MANUALE_T,     // numero in Manuale: cambia la temperatura manuale
+  NON_ORA,       // numero in Spento o Vacanza
+  FUORI_LIMITI,  // temperatura fuori da 5…30 °C
+  NON_CAPITO
+};
+struct Comando {
+  Azione a = Azione::NIENTE;
+  float t = NAN;
+};
+
+constexpr int64_t COMANDO_VALIDO_S = 300;  // un comando più vecchio di 5 minuti non si esegue
+constexpr float T_COMANDO_MIN = 5.0f, T_COMANDO_MAX = 30.0f;
+
+enum class Provenienza : uint8_t { BUONO, ESTRANEO, SCADUTO };
+
+// chat = chi scrive, mia = chat in secrets.yaml; date in secondi UTC (come id(ora).now().timestamp)
+inline Provenienza provenienza(int64_t chat, int64_t mia, bool da_bot, int64_t data, int64_t adesso) {
+  if (chat != mia || da_bot || mia == 0) return Provenienza::ESTRANEO;
+  if (adesso - data > COMANDO_VALIDO_S) return Provenienza::SCADUTO;
+  return Provenienza::BUONO;
+}
+
+// Testo libero o pulsante → azione. Parole intere (minuscole, senza accenti né emoji), virgola decimale.
+inline Comando capisci(const std::string &testo, Modo modo) {
+  std::string parole[12];
+  int n = 0;
+  float numero = NAN;
+  std::string w;
+  size_t lim = testo.size() < 200 ? testo.size() : 200;
+  for (size_t i = 0; i <= lim; i++) {
+    char c = i < lim ? testo[i] : ' ';
+    bool lettera = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    bool decimale = (c == ',' || c == '.') && !w.empty() && w.back() >= '0' && w.back() <= '9' && i + 1 < lim &&
+                    testo[i + 1] >= '0' && testo[i + 1] <= '9';
+    if (lettera || decimale) {
+      w += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : decimale ? '.' : c;
+      continue;
+    }
+    if (w.empty()) continue;
+    bool cifre = true;
+    for (char d : w)
+      if (!((d >= '0' && d <= '9') || d == '.')) cifre = false;
+    if (cifre) {
+      if (std::isnan(numero) && w.size() <= 6) numero = std::strtof(w.c_str(), nullptr);
+    } else if (n < 12) {
+      parole[n++] = w;
+    }
+    w.clear();
+  }
+  auto c_e = [&](std::initializer_list<const char *> l) {
+    for (int i = 0; i < n; i++)
+      for (const char *x : l)
+        if (parole[i] == x) return true;
+    return false;
+  };
+  Comando r;
+  if (testo.find('?') != std::string::npos) r.a = Azione::STATO;  // una domanda non comanda mai
+  else if (c_e({"spegni", "spegnere", "spegnilo", "spento", "off", "stop"})) r.a = Azione::SPENTO;
+  else if (c_e({"auto", "automatico", "programma"})) r.a = Azione::AUTOMATICO;
+  else if (c_e({"accendi", "accendere", "accendilo", "manuale", "on"})) r.a = Azione::ACCENDI;
+  else if (!std::isnan(numero) && (n == 0 || c_e({"gradi", "grado", "c", "metti", "imposta", "temperatura"})))
+    r.a = modo == Modo::AUTOMATICO ? Azione::TEMPORANEA : modo == Modo::MANUALE ? Azione::MANUALE_T : Azione::NON_ORA;
+  else if (c_e({"stato", "status", "info", "temperatura", "caldaia", "acceso", "accesa"})) r.a = Azione::STATO;
+  else if (c_e({"start", "aiuto", "help", "comandi"})) r.a = Azione::AIUTO;
+  else if (n == 0 && std::isnan(numero)) r.a = Azione::AIUTO;
+  else r.a = Azione::NON_CAPITO;
+  // «non accendere», «non spegnere»: una negazione non deve MAI fare il contrario di quel che si chiede
+  bool cambia = r.a == Azione::ACCENDI || r.a == Azione::SPENTO || r.a == Azione::AUTOMATICO ||
+                r.a == Azione::TEMPORANEA || r.a == Azione::MANUALE_T;
+  if (cambia && c_e({"non", "no", "niente", "mai"})) return Comando{Azione::NON_CAPITO, NAN};
+
+  bool vuole_t = r.a == Azione::ACCENDI || r.a == Azione::TEMPORANEA || r.a == Azione::MANUALE_T ||
+                 r.a == Azione::NON_ORA;
+  if (vuole_t && !std::isnan(numero)) {
+    if (numero < T_COMANDO_MIN || numero > T_COMANDO_MAX) {
+      r.a = Azione::FUORI_LIMITI;
+      r.t = numero;
+    } else {
+      r.t = std::round(numero * 2.0f) / 2.0f;  // passi di 0,5 come in pagina
+    }
+  }
+  return r;
+}
+
+inline std::string intero_testo(float x) {
+  if (std::isnan(x)) return "21";
+  char b[16];
+  if (std::fabs(x - std::round(x)) < 0.01f) std::snprintf(b, sizeof b, "%d", static_cast<int>(std::lround(x)));
+  else std::snprintf(b, sizeof b, "%.1f", x);
+  for (char *p = b; *p; p++)
+    if (*p == '.') *p = ',';
+  return b;
+}
+
+// Due righe sullo stato, per le risposte. temp = ultima temperatura (NAN = nessuna).
+inline std::string riassunto(const Termostato &t, const Uscita &u, float temp) {
+  std::string s;
+  switch (t.modo()) {
+    case Modo::SPENTO: s = "⛔ Spento"; break;
+    case Modo::MANUALE: s = "🔥 Manuale " + Notifiche::gradi(u.richiesta); break;
+    case Modo::VACANZA: s = "🧳 Vacanza " + Notifiche::gradi(u.richiesta); break;
+    default:
+      if (u.fonte == Fonte::TEMPORANEA) {
+        s = "🕒 Automatico, " + Notifiche::gradi(u.richiesta) + " ancora per " +
+            std::to_string((u.temporanea_resta_s + 59) / 60) + " min";
+      } else if (u.fonte == Fonte::RISERVA) {
+        s = "🕒 Automatico senza ora: " + Notifiche::gradi(u.richiesta);
+      } else {
+        const char *l = u.livello == 'G' ? "Giorno" : u.livello == 'R' ? "Ridotta" : "Notte";
+        s = std::string("🕒 Automatico, ") + l + " " + Notifiche::gradi(u.richiesta);
+      }
+  }
+  s += "\nIn casa " + (std::isnan(temp) ? std::string("--") : Notifiche::gradi(temp)) + " · caldaia ";
+  if (u.rele) {
+    s += "accesa";
+  } else {
+    s += "spenta";
+    if (u.guasto == Guasto::NESSUNO && !std::isnan(u.richiesta) && !std::isnan(temp) &&
+        temp >= u.richiesta - t.imp.isteresi)
+      s += " (temperatura raggiunta)";
+  }
+  if (u.guasto == Guasto::MUTO) s += "\n⚠️ Termometro muto: caldaia spenta per sicurezza.";
+  else if (u.guasto == Guasto::FUORI_SCALA) s += "\n⚠️ Valore del termometro impossibile: caldaia spenta.";
+  else if (u.guasto == Guasto::TEMPO_MASSIMO)
+    s += "\n⚠️ Tempo massimo superato: caldaia ferma finché non si sceglie di nuovo una modalità.";
+  return s;
+}
+
+inline const char *AIUTO_TELEGRAM =
+    "Puoi scrivere (o usare i pulsanti):\n"
+    "• «accendi» o «accendi 21»: Manuale, resta così finché non scrivi «auto»\n"
+    "• «auto»: torna il programma\n"
+    "• «spento»: caldaia sempre spenta\n"
+    "• «21,5»: in Automatico vale un'ora, in Manuale cambia la temperatura\n"
+    "• «stato»: come va in casa";
+
+inline const char *COMANDO_TARDI =
+    "Un comando è arrivato dopo più di 5 minuti (centralina senza Internet?): non l'ho eseguito. "
+    "Ripetilo se serve.";
+
+// Risposta a un comando già eseguito (t, u, temp letti DOPO la regolazione).
+inline std::string risposta(const Comando &c, const Termostato &t, const Uscita &u, float temp) {
+  switch (c.a) {
+    case Azione::AIUTO: return AIUTO_TELEGRAM;
+    case Azione::NON_CAPITO: return std::string("Non ho capito.\n") + AIUTO_TELEGRAM;
+    case Azione::FUORI_LIMITI: return "La temperatura va da 5 a 30 °C: non ho cambiato nulla.";
+    case Azione::NON_ORA:
+      return "Adesso è in " + std::string(t.modo() == Modo::VACANZA ? "Vacanza" : "Spento") +
+             ": scrivi «accendi " + intero_testo(c.t) + "» oppure «auto».";
+    case Azione::ACCENDI: return "Fatto: Manuale fino a quando scrivi «auto».\n" + riassunto(t, u, temp);
+    case Azione::AUTOMATICO: return "Fatto: torna il programma.\n" + riassunto(t, u, temp);
+    case Azione::SPENTO: return "Fatto: spento, la caldaia non si accende.\n" + riassunto(t, u, temp);
+    case Azione::TEMPORANEA: return "Fatto: per un'ora, poi torna il programma.\n" + riassunto(t, u, temp);
+    case Azione::MANUALE_T: return "Fatto.\n" + riassunto(t, u, temp);
+    default: return riassunto(t, u, temp);
+  }
+}
+
+// Se la risposta di Telegram è troncata o illeggibile: almeno l'update_id, per passare oltre.
+inline bool cerca_update_id(const std::string &corpo, int64_t &id) {
+  size_t p = corpo.find("\"update_id\":");
+  if (p == std::string::npos) return false;
+  p += 12;
+  while (p < corpo.size() && corpo[p] == ' ') p++;
+  int64_t v = 0;
+  size_t inizio = p;
+  while (p < corpo.size() && corpo[p] >= '0' && corpo[p] <= '9' && p - inizio < 18) v = v * 10 + (corpo[p++] - '0');
+  if (p == inizio) return false;
+  id = v;
+  return true;
+}
+
+// Quando chiedere a Telegram i messaggi nuovi (tempo reale). Una richiesta alla volta.
+class Ascolto {
+ public:
+  static constexpr uint32_t OGNI_MS = 20000;         // di solito
+  static constexpr uint32_t SUBITO_MS = 2000;        // appena arrivato un messaggio: forse ce n'è un altro
+  static constexpr uint32_t RISPOSTA_MAX_MS = 30000; // poi conta come errore
+  static constexpr uint32_t ATTESA_MAX_MS = 120000;  // dopo errori; < COMANDO_VALIDO_S, o i comandi scadrebbero
+
+  int64_t offset = -1;  // -1: al primo giro solo l'ultimo messaggio in attesa (gli altri si scartano)
+
+  bool da_chiedere(uint32_t ms) {
+    if (in_volo_) {
+      if (static_cast<uint32_t>(ms - da_) < RISPOSTA_MAX_MS) return false;
+      errore(da_ + RISPOSTA_MAX_MS);  // l'attesa parte dalla scadenza, non da quando ce ne accorgiamo
+    }
+    if (static_cast<uint32_t>(ms - da_) < attesa_) return false;
+    in_volo_ = true;
+    da_ = ms;
+    return true;
+  }
+  void letto(int64_t update_id) { offset = update_id + 1; }
+  void risposta(bool messaggio, uint32_t ms) {
+    if (!in_volo_) return;
+    in_volo_ = false, errori_ = 0, da_ = ms;
+    attesa_ = messaggio ? SUBITO_MS : OGNI_MS;
+  }
+  void errore(uint32_t ms) {
+    in_volo_ = false, da_ = ms;
+    errori_++;
+    uint32_t a = OGNI_MS << (errori_ < 4 ? errori_ : 3);
+    attesa_ = a < ATTESA_MAX_MS ? a : ATTESA_MAX_MS;
+  }
+  bool in_volo() const { return in_volo_; }
+  uint32_t attesa() const { return attesa_; }
+  // Dopo un buco di rete i messaggi vecchi arrivano uno per uno: «arrivato tardi» si dice una volta sola,
+  // finché non arriva un comando valido.
+  bool dire_scaduto() {
+    bool r = !scaduto_detto_;
+    scaduto_detto_ = true;
+    return r;
+  }
+  void comando_valido() { scaduto_detto_ = false; }
+
+ private:
+  bool scaduto_detto_ = false;
+  bool in_volo_ = false;
+  uint32_t da_ = 0, attesa_ = 0;
+  int errori_ = 0;
 };
 
 }  // namespace termo

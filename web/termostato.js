@@ -398,7 +398,8 @@ function viewImpostazioni() {
     row('Ora', S.timeOk ? 'sincronizzata · ' + fClock(S.now) : 'non disponibile', S.timeOk ? 't-ok' : 't-ko') +
     row('Relè', S.heating && !S.fault ? 'chiuso (caldaia accesa)' : 'aperto') +
     row('Acceso oggi', dg.onToday == null ? '--' : fUptime(dg.onToday)) +
-    row('Memoria libera', dg.heap == null ? '--' : Math.round(dg.heap / 1024) + ' KB') +
+    row('Memoria libera', dg.heap == null ? '--' : Math.round(dg.heap / 1024) + ' KB' +
+      (dg.block == null ? '' : ' · blocco più grande ' + Math.round(dg.block / 1024) + ' KB')) +
     row('In funzione da', dg.uptime == null ? '--' : fUptime(dg.uptime)) +
     row('Versione', esc(dg.version || '--')) + '</div>' + tgCard();
   if (backend && backend.extraCard) h += backend.extraCard();
@@ -425,6 +426,12 @@ function tgCard() {
     '<button type="button" data-act="tg" data-v="0" aria-pressed="' + !on + '">Spente</button></div></div>' +
     '<div class="t-row"><span>Stato</span><span class="v ' + cls + '">' + stato + '</span></div>' +
     '<div class="t-row"><span>Ultimo avviso</span><span class="v">' + (g.u ? esc(g.u) : '--') + '</span></div>' +
+    '<div class="t-row"><span>Comandi dalla chat<br><small class="t-note" style="margin:0">«accendi», «auto», «spento», «21,5», «stato»</small></span>' +
+    '<div class="t-seg" role="group" aria-label="Comandi da Telegram">' +
+    '<button type="button" data-act="tgcmd" data-v="1" aria-pressed="' + !!S.tgCmd + '">Sì</button>' +
+    '<button type="button" data-act="tgcmd" data-v="0" aria-pressed="' + !S.tgCmd + '">No</button></div></div>' +
+    (S.tgCmd ? '<div class="t-row"><span>Ultimo comando</span><span class="v">' + (g.c ? esc(g.c) : '--') + '</span></div>' : '') +
+    (g.z ? '<div class="t-row"><span>Messaggi da sconosciuti</span><span class="v t-ko">' + g.z + (g.z === 1 ? ' ignorato' : ' ignorati') + '</span></div>' : '') +
     (g.k ? '' : '<p class="t-note">Servono il token del bot e il numero della chat in <code>secrets.yaml</code>, poi ricaricare il firmware.</p>') +
     '<button type="button" class="t-btn" data-act="tgtest" style="width:100%;margin-top:12px"' + (g.k && on ? '' : ' disabled') + '>Manda un messaggio di prova</button></div>';
 }
@@ -608,6 +615,7 @@ function onClick(ev) {
   else if (act === 'endvac') { send('endVacation'); ui.vacUntil = null; toast('Bentornato: programma automatico'); }
   else if (act === 'range') { ui.range = +v; render(true); }
   else if (act === 'tg') { S.tgOn = v === '1'; render(true); send('tg', v === '1'); }
+  else if (act === 'tgcmd') { S.tgCmd = v === '1'; render(true); send('tgCmd', v === '1'); }
   else if (act === 'tgtest') { send('tgTest'); toast('Messaggio di prova in partenza'); }
   else if (backend && backend.onAction) backend.onAction(act, v);
 }
@@ -657,7 +665,7 @@ function esphome() {
     temp: null, hum: null, batt: null, lastSeen: null, bleRssi: null, heating: false, mode: 'auto',
     manualSet: 20, override: null, levels: { G: 20.5, R: 18, N: 17 }, program: '', vacanza: { until: 0, temp: 12 },
     settings: { ist: 0.3, maxOn: 4, timeout: 5, riserva: 17 }, timeOk: false, now: Date.now(), fault: null,
-    diag: {}, connected: false, history: null, tg: null, tgOn: false
+    diag: {}, connected: false, history: null, tg: null, tgOn: false, tgCmd: false
   };
   var MODE_IN = { Automatico: 'auto', Manuale: 'manuale', Spento: 'spento', Vacanza: 'vacanza' };
   var MODE_OUT = { auto: 'Automatico', manuale: 'Manuale', spento: 'Spento', vacanza: 'Vacanza' };
@@ -671,7 +679,7 @@ function esphome() {
     'Temperatura': function (v) { st.temp = v; }, 'Umidità': function (v) { st.hum = v; },
     'Batteria termometro': function (v) { st.batt = v; }, 'Segnale termometro': function (v) { st.bleRssi = v; },
     'Segnale Wi-Fi': function (v) { st.diag.wifi = v; }, 'In funzione da': function (v) { st.diag.uptime = v; },
-    'Memoria libera': function (v) { st.diag.heap = v; }, 'Caldaia accesa oggi': function (v) { st.diag.onToday = v; }
+    'Memoria libera': function (v) { st.diag.heap = v; }, 'Blocco libero più grande': function (v) { st.diag.block = v; }, 'Caldaia accesa oggi': function (v) { st.diag.onToday = v; }
   };
   var cb, es, last = 0, ready = false, queued = false;
 
@@ -722,6 +730,7 @@ function esphome() {
       else if (name === 'Telegram') { try { st.tg = JSON.parse(v); } catch (x) { st.tg = null; } }
     }
     else if (dom === 'switch' && name === 'Notifiche Telegram') st.tgOn = !!v;
+    else if (dom === 'switch' && name === 'Comandi da Telegram') st.tgCmd = !!v;
     else if (dom === 'select' && name === 'Modalità') st.mode = MODE_IN[v] || st.mode;
     else if (dom === 'text' && name === 'Programma') st.program = v;
     else if (dom === 'datetime' && name === 'Fine vacanza') st.vacanza.until = localTs(v);
@@ -777,6 +786,7 @@ function esphome() {
           .then(function (ok) { return ok && setMode('vacanza'); });
       else if (cmd === 'endVacation') setMode('auto');
       else if (cmd === 'tg') post('switch', 'Notifiche Telegram', a ? 'turn_on' : 'turn_off');
+      else if (cmd === 'tgCmd') post('switch', 'Comandi da Telegram', a ? 'turn_on' : 'turn_off');
       else if (cmd === 'tgTest') post('button', 'Messaggio di prova Telegram', 'press');
     }
   };

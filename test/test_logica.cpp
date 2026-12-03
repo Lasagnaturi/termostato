@@ -498,6 +498,163 @@ static void notifiche() {
   }
 }
 
+// ---------------------------------------------------------------- comandi da Telegram
+static void comandi() {
+  const Modo A = Modo::AUTOMATICO, M = Modo::MANUALE, S = Modo::SPENTO, V = Modo::VACANZA;
+  auto az = [](const char *t, Modo m) { return capisci(t, m).a; };
+
+  CASO("comandi: pulsanti con emoji e parole libere");
+  VERIFICA(az("🔥 Accendi", S) == Azione::ACCENDI);
+  VERIFICA(az("🕒 Auto", M) == Azione::AUTOMATICO);
+  VERIFICA(az("⛔ Spento", A) == Azione::SPENTO);
+  VERIFICA(az("🌡️ Stato", A) == Azione::STATO);
+  VERIFICA(az("accendi riscaldamento", S) == Azione::ACCENDI);
+  VERIFICA(az("Spegni il riscaldamento", A) == Azione::SPENTO);
+  VERIFICA(az("torna al programma", M) == Azione::AUTOMATICO);
+  VERIFICA(az("/start", A) == Azione::AIUTO);
+  VERIFICA(az("/accendi@TermostatoBot", A) == Azione::ACCENDI);
+  VERIFICA(az("", A) == Azione::AIUTO);
+  VERIFICA(az("ciao", A) == Azione::NON_CAPITO);
+  VERIFICA(az("autostrada", A) == Azione::NON_CAPITO);  // parole intere, non pezzi
+  VERIFICA(az("riaccendilo dopo", A) == Azione::NON_CAPITO);
+
+  CASO("comandi: una negazione non fa mai il contrario");
+  VERIFICA(az("non accendere", S) == Azione::NON_CAPITO);
+  VERIFICA(az("non accendere il riscaldamento", S) == Azione::NON_CAPITO);
+  VERIFICA(az("non spegnere", A) == Azione::NON_CAPITO);
+  VERIFICA(az("no, auto", M) == Azione::NON_CAPITO);
+  VERIFICA(az("non 22", A) == Azione::NON_CAPITO);
+  VERIFICA(az("non lo so", A) == Azione::NON_CAPITO);
+
+  CASO("comandi: «temperatura» con un numero cambia la temperatura, da sola chiede lo stato");
+  VERIFICA(capisci("metti la temperatura a 22", A).a == Azione::TEMPORANEA);
+  VERIFICA(capisci("temperatura 22", M).a == Azione::MANUALE_T && capisci("temperatura 22", M).t == 22.0f);
+  VERIFICA(az("temperatura", A) == Azione::STATO);
+  VERIFICA(az("che temperatura c'è?", A) == Azione::STATO);
+  VERIFICA(az("che temperatura c'è a 22?", A) == Azione::STATO);
+
+  CASO("comandi: una domanda non comanda mai");
+  VERIFICA(az("è acceso?", A) == Azione::STATO);
+  VERIFICA(az("è spento?", M) == Azione::STATO);
+  VERIFICA(az("accendo?", S) == Azione::STATO);
+
+  CASO("comandi: temperature (virgola, passi di 0,5, limiti 5…30)");
+  Comando c = capisci("accendi a 21", S);
+  VERIFICA(c.a == Azione::ACCENDI && c.t == 21.0f);
+  c = capisci("Accendi 21,5°C", A);
+  VERIFICA(c.a == Azione::ACCENDI && c.t == 21.5f);
+  c = capisci("accendi", A);
+  VERIFICA(c.a == Azione::ACCENDI && std::isnan(c.t));
+  c = capisci("21,3", A);
+  VERIFICA(c.a == Azione::TEMPORANEA && c.t == 21.5f);
+  c = capisci("metti 19.5 gradi", A);
+  VERIFICA(c.a == Azione::TEMPORANEA && c.t == 19.5f);
+  VERIFICA(capisci("22", M).a == Azione::MANUALE_T);
+  VERIFICA(capisci("22", S).a == Azione::NON_ORA && capisci("22", V).a == Azione::NON_ORA);
+  c = capisci("accendi 35", S);
+  VERIFICA(c.a == Azione::FUORI_LIMITI && c.t == 35.0f);
+  VERIFICA(capisci("2026", A).a == Azione::FUORI_LIMITI);
+  VERIFICA(capisci("4", A).a == Azione::FUORI_LIMITI);
+  VERIFICA(capisci("spegni a 21", A).a == Azione::SPENTO);  // il numero non conta
+
+  CASO("comandi: solo dalla mia chat, non da bot, non scaduti (5 minuti)");
+  const int64_t mia = 5551234567LL, adesso = 1800000000LL;  // id oltre i 32 bit
+  VERIFICA(provenienza(mia, mia, false, adesso - 10, adesso) == Provenienza::BUONO);
+  VERIFICA(provenienza(mia + 1, mia, false, adesso, adesso) == Provenienza::ESTRANEO);
+  VERIFICA(provenienza(mia & 0xFFFFFFFFLL, mia, false, adesso, adesso) == Provenienza::ESTRANEO);
+  VERIFICA(provenienza(mia, mia, true, adesso, adesso) == Provenienza::ESTRANEO);
+  VERIFICA(provenienza(0, 0, false, adesso, adesso) == Provenienza::ESTRANEO);  // chat non configurata
+  VERIFICA(provenienza(mia, mia, false, adesso - 301, adesso) == Provenienza::SCADUTO);
+  VERIFICA(provenienza(mia, mia, false, adesso - 300, adesso) == Provenienza::BUONO);
+
+  CASO("comandi: risposte con lo stato vero");
+  {
+    Termostato t;
+    t.imposta_modo(Modo::MANUALE);
+    t.imp.manuale = 21.0f;
+    Ingressi in = ingresso(19.4f, 0, 7, 0, 1000);
+    Uscita u = t.passo(in);
+    std::string r = risposta(capisci("accendi", S), t, u, 19.4f);
+    VERIFICA(ha(r, "Fatto: Manuale fino a quando scrivi «auto»."));
+    VERIFICA(ha(r, "🔥 Manuale 21,0 °C\nIn casa 19,4 °C · caldaia accesa"));
+    in = ingresso(21.0f, 0, 7, 0, 20000);
+    u = t.passo(in);
+    VERIFICA(ha(risposta(capisci("stato", M), t, u, 21.0f), "caldaia spenta (temperatura raggiunta)"));
+    in.lettura = false;
+    u = t.passo(in);
+    VERIFICA(ha(risposta(capisci("stato", M), t, u, NAN), "In casa -- · caldaia spenta\n⚠️ Termometro muto"));
+    t.imposta_modo(Modo::AUTOMATICO);
+    t.temporanea(22.0f, 20000);
+    in = ingresso(20.0f, 0, 7, 0, 20000);
+    u = t.passo(in);
+    VERIFICA(ha(risposta(capisci("22", A), t, u, 20.0f), "🕒 Automatico, 22,0 °C ancora per 60 min"));
+    t.imposta_modo(Modo::SPENTO);
+    u = t.passo(in);
+    VERIFICA(risposta(capisci("22,5", S), t, u, 20.0f) == "Adesso è in Spento: scrivi «accendi 22,5» oppure «auto».");
+    VERIFICA(ha(risposta(capisci("boh", S), t, u, 20.0f), "Non ho capito.\nPuoi scrivere"));
+    VERIFICA(ha(risposta(capisci("accendi 40", S), t, u, 20.0f), "da 5 a 30 °C: non ho cambiato nulla"));
+  }
+
+  CASO("comandi: «arrivato tardi» detto una volta sola finché non arriva un comando valido");
+  {
+    Ascolto a;
+    VERIFICA(a.dire_scaduto() && !a.dire_scaduto() && !a.dire_scaduto());
+    a.comando_valido();
+    VERIFICA(a.dire_scaduto());
+  }
+
+  CASO("comandi: update_id anche da una risposta troncata");
+  int64_t id = 0;
+  VERIFICA(cerca_update_id("{\"ok\":true,\"result\":[{\"update_id\":987654321012,\"message\":{\"mess", id) &&
+           id == 987654321012LL);
+  VERIFICA(!cerca_update_id("{\"ok\":true,\"result\":[]}", id));
+  VERIFICA(!cerca_update_id("{\"ok\":true,\"result\":[{\"update_id\":", id));
+
+  CASO("comandi: ritmo delle richieste (20 s, 2 s dopo un messaggio, attese dopo errori, una alla volta)");
+  {
+    Ascolto a;
+    VERIFICA(a.offset == -1);
+    VERIFICA(a.da_chiedere(0));
+    VERIFICA(!a.da_chiedere(1000));  // una alla volta
+    a.letto(41);
+    a.risposta(true, 1000);
+    VERIFICA(a.offset == 42);
+    VERIFICA(!a.da_chiedere(2500) && a.da_chiedere(3000));
+    a.risposta(false, 3000);
+    VERIFICA(!a.da_chiedere(22000) && a.da_chiedere(23000));
+    a.errore(23000);
+    VERIFICA(a.attesa() == 40000);
+    for (int k = 0; k < 10; k++) a.errore(23000);
+    VERIFICA(a.attesa() == Ascolto::ATTESA_MAX_MS && Ascolto::ATTESA_MAX_MS < COMANDO_VALIDO_S * 1000);
+    VERIFICA(a.da_chiedere(23000 + Ascolto::ATTESA_MAX_MS));
+    VERIFICA(!a.da_chiedere(23000 + Ascolto::ATTESA_MAX_MS + 29000));
+    VERIFICA(a.da_chiedere(23000 + Ascolto::ATTESA_MAX_MS + 30000 + Ascolto::ATTESA_MAX_MS));  // risposta mai arrivata
+  }
+
+  CASO("comandi: le risposte passano davanti, anche con avvisi spenti e oltre 6 all'ora");
+  {
+    Notifiche n;
+    n.configurate = true;
+    for (int k = 0; k < 3; k++) n.prova();
+    std::string m;
+    VERIFICA(n.da_inviare(0, m));  // un avviso in viaggio
+    n.rispondi("risposta 1");
+    VERIFICA(n.in_coda() == 4);
+    n.esito(true, 0, 200);
+    VERIFICA(n.da_inviare(0, m) && m == "risposta 1");
+    n.esito(true, 0, 200);
+    n.imposta_attive(false);
+    for (int k = 0; k < 10; k++) {
+      n.rispondi("r");
+      VERIFICA(n.da_inviare(0, m) && m == "r");
+      n.esito(true, 0, 200);
+    }
+    n.comando_ricevuto("accendi \"21\"");
+    n.estraneo();
+    VERIFICA(ha(n.stato_json(0), ",\"c\":\"accendi \\\"21\\\"\",\"z\":1}"));
+  }
+}
+
 int main() {
   std::printf("Prove della logica del termostato\n");
   programma();
@@ -507,6 +664,7 @@ int main() {
   sicurezze();
   testi();
   notifiche();
+  comandi();
   std::printf("\n%d verifiche, %d fallite\n", totali, fallite);
   return fallite ? 1 : 0;
 }

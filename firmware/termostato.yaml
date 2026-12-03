@@ -20,6 +20,7 @@ esphome:
           g_logica.imposta_modo(modo_da_testo(id(modalita).current_option()));
           g_notifiche.configurate = sizeof("${telegram_token}") > 1 && sizeof("${telegram_chat_id}") > 1;
           g_notifiche.imposta_attive(id(notifiche_tg).state);
+          g_chat_mia = std::strtoll("${telegram_chat_id}", nullptr, 10);  // id a 64 bit
           g_notifiche.avvio(motivo_avvio());  // parte quando ci sono Wi-Fi e ora
       - script.execute: regola
 
@@ -150,23 +151,115 @@ interval:
           id(storico).publish_state(g_storico.testo());
           if (g_ultima.rele) id(acceso_oggi_s) += 300;
           id(acceso_oggi).publish_state(id(acceso_oggi_s));
-  - interval: 5s  # notifiche: una alla volta, solo con Wi-Fi e ora (cioè con Internet)
+  # Telegram: UNA connessione HTTPS alla volta (invio o ascolto), solo con Wi-Fi e ora (cioè Internet).
+  - interval: 2s
     then:
-      - if:
+      - if:  # avvisi e risposte
           condition:
             lambda: |-
               return wifi::global_wifi_component->is_connected() && id(ora).now().is_valid() &&
-                     g_notifiche.da_inviare(millis(), g_tg_testo);
+                     !g_ascolto.in_volo() && g_notifiche.da_inviare(millis(), g_tg_testo);
           then:
             - http_request.post:
                 url: "https://api.telegram.org/bot${telegram_token}/sendMessage"
-                json:
-                  chat_id: "${telegram_chat_id}"
-                  text: !lambda return g_tg_testo;
+                json: !lambda |-
+                  root["chat_id"] = "${telegram_chat_id}";
+                  root["text"] = g_tg_testo;  // testo semplice: niente parse_mode, niente da proteggere
+                  if (id(comandi_tg).state) {  // pulsanti fissi sotto la chat
+                    JsonObject k = root["reply_markup"].to<JsonObject>();
+                    JsonArray righe = k["keyboard"].to<JsonArray>();
+                    JsonArray r1 = righe.add<JsonArray>();
+                    r1.add("🔥 Accendi");
+                    r1.add("🕒 Auto");
+                    r1.add("⛔ Spento");
+                    righe.add<JsonArray>().add("🌡️ Stato");
+                    k["resize_keyboard"] = true;
+                    k["is_persistent"] = true;
+                  }
                 on_response:
                   - lambda: g_notifiche.esito(response->status_code == 200, millis(), response->status_code);
                 on_error:
                   - lambda: g_notifiche.esito(false, millis(), -1);
+      - if:  # comandi: chiede a Telegram il prossimo messaggio (ogni 20 s; subito dopo uno arrivato)
+          condition:
+            lambda: |-
+              return wifi::global_wifi_component->is_connected() && id(ora).now().is_valid() &&
+                     id(comandi_tg).state && g_notifiche.configurate && !g_notifiche.in_volo() &&
+                     g_ascolto.da_chiedere(millis());
+          then:
+            - http_request.get:
+                url: !lambda |-
+                  return "https://api.telegram.org/bot${telegram_token}/getUpdates?limit=1&timeout=0"
+                         "&allowed_updates=%5B%22message%22%5D&offset=" + std::to_string(g_ascolto.offset);
+                capture_response: true
+                max_response_buffer_size: 3kB
+                on_response:
+                  - lambda: |-
+                      if (response->status_code != 200) {
+                        g_ascolto.errore(millis());
+                        return;
+                      }
+                      bool arrivato = false, ha_testo = false, da_bot = false;
+                      int64_t uid = 0, chat = 0, data = 0;
+                      std::string testo;
+                      bool letto = json::parse_json(body, [&](JsonObject root) -> bool {
+                        JsonArray r = root["result"];
+                        if (r.size() == 0) return true;
+                        JsonObject u = r[0];
+                        uid = u["update_id"].as<int64_t>();
+                        arrivato = true;
+                        JsonObject m = u["message"];
+                        chat = m["chat"]["id"].as<int64_t>();
+                        data = m["date"].as<int64_t>();
+                        da_bot = m["from"]["is_bot"].as<bool>();
+                        if (m["text"].is<const char *>()) testo = m["text"].as<std::string>(), ha_testo = true;
+                        return true;
+                      });
+                      if (!letto) {  // troncato o illeggibile: si salta, così la coda non si blocca
+                        arrivato = termo::cerca_update_id(body, uid);
+                      }
+                      if (arrivato) g_ascolto.letto(uid);
+                      g_ascolto.risposta(arrivato, millis());
+                      if (!letto || !arrivato || !ha_testo) return;
+
+                      auto prov = termo::provenienza(chat, g_chat_mia, da_bot, data, id(ora).now().timestamp);
+                      if (prov == termo::Provenienza::ESTRANEO) {
+                        g_notifiche.estraneo();  // nessuna risposta: chi non è la nostra chat non sa nulla
+                        ESP_LOGW("telegram", "Messaggio da una chat sconosciuta, ignorato");
+                        return;
+                      }
+                      if (prov == termo::Provenienza::SCADUTO) {
+                        g_notifiche.comando_ricevuto(testo + " (arrivato tardi, ignorato)");
+                        if (g_ascolto.dire_scaduto()) g_notifiche.rispondi(termo::COMANDO_TARDI);  // una volta sola
+                        return;
+                      }
+                      g_ascolto.comando_valido();
+                      g_notifiche.comando_ricevuto(testo);
+                      auto c = termo::capisci(testo, g_logica.modo());
+                      // come la pagina: prima la temperatura, poi la modalità (salvate, stesse sicurezze)
+                      if ((c.a == termo::Azione::ACCENDI || c.a == termo::Azione::MANUALE_T) && !std::isnan(c.t)) {
+                        auto n = id(manuale_n).make_call();
+                        n.set_value(c.t);
+                        n.perform();
+                      }
+                      if (c.a == termo::Azione::TEMPORANEA) {
+                        auto n = id(temporanea).make_call();
+                        n.set_value(c.t);
+                        n.perform();
+                      }
+                      const char *modo = c.a == termo::Azione::ACCENDI ? "Manuale"
+                                       : c.a == termo::Azione::AUTOMATICO ? "Automatico"
+                                       : c.a == termo::Azione::SPENTO ? "Spento" : nullptr;
+                      if (modo != nullptr) {
+                        auto sc = id(modalita).make_call();
+                        sc.set_option(modo);
+                        sc.perform();
+                      }
+                      id(regola).execute();  // risposta sullo stato DOPO la regolazione
+                      float t = g_ultima.guasto == termo::Guasto::MUTO ? NAN : id(temperatura).state;
+                      g_notifiche.rispondi(termo::risposta(c, g_logica, g_ultima, t));
+                on_error:
+                  - lambda: g_ascolto.errore(millis());
       - lambda: |-
           auto s = g_notifiche.stato_json(millis());
           if (s != id(telegram).state) id(telegram).publish_state(s);
@@ -187,6 +280,13 @@ switch:
       - lambda: g_notifiche.imposta_attive(true);
     on_turn_off:
       - lambda: g_notifiche.imposta_attive(false);
+  - platform: template
+    id: comandi_tg
+    name: Comandi da Telegram   # solo dalla chat in secrets.yaml
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - lambda: g_ascolto.offset = -1;  # riattivati: come all'avvio, solo l'ultimo messaggio arretrato
 
 binary_sensor:
   - platform: template
@@ -226,6 +326,12 @@ sensor:
     accuracy_decimals: 0
     update_interval: 60s
     lambda: return esp_get_free_heap_size();
+  - platform: template  # se cala nei giorni mentre la memoria libera resta uguale: memoria frammentata
+    name: Blocco libero più grande
+    unit_of_measurement: B
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   - platform: template
     id: acceso_oggi
     name: Caldaia accesa oggi
@@ -366,6 +472,7 @@ number:
       - lambda: g_logica.imp.notte = x;
       - script.execute: regola
   - platform: template
+    id: manuale_n
     name: Manuale
     min_value: 5
     max_value: 30

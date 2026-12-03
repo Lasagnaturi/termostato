@@ -14,6 +14,11 @@
 //   tg_invia <reale_ms>            → messaggio da mandare adesso (a capo = \n) | - (niente)
 //   tg_esito <0|1> <reale_ms> <codice>  → ok
 //   tg_stato <reale_ms>            → JSON per il text_sensor Telegram
+//   tg_chat <id>                   chat da cui si accettano comandi                → ok
+//   tg_comando <chat> <bot 0|1> <data> <adesso> <testo…>
+//                                  → estraneo | scaduto | <azione> <t|nan>  (come la lambda del firmware;
+//                                    il chiamante applica l'azione alle entità e poi chiede tg_risposta)
+//   tg_risposta <azione> <t|nan>   risposta sullo stato dell'ultimo passo, messa in coda → ok
 #include "../firmware/termostato_logica.h"
 
 #include <cstdlib>
@@ -31,6 +36,10 @@ int main() {
   Termostato t;
   Storico st;
   Notifiche nt;
+  int64_t chat_mia = 0;
+  Ascolto asc;  // solo per «arrivato tardi» detto una volta
+  Uscita ultima;
+  float ultima_t = NAN;
   std::string riga;
   while (std::getline(std::cin, riga)) {
     if (!riga.empty() && riga.back() == '\r') riga.pop_back();
@@ -67,6 +76,8 @@ int main() {
       Modo prima = t.modo();
       Uscita u = t.passo(i);
       nt.passo(t, u, i, prima, num(pila));
+      ultima = u;
+      ultima_t = u.guasto == Guasto::MUTO ? NAN : i.temperatura;
       std::cout << stato_json(t, u, i) << ' ' << (t.temporanea_attiva() ? 1 : 0);
     } else if (c == "storico") {
       std::string tv, rv; int h; long long e; in >> tv >> rv >> h >> e;
@@ -87,6 +98,33 @@ int main() {
       for (char ch : m) { if (ch == '\n') std::cout << "\\n"; else std::cout << ch; }
     } else if (c == "tg_esito") {
       int ok, cod; uint32_t ms; in >> ok >> ms >> cod; nt.esito(ok, ms, cod); std::cout << "ok";
+    } else if (c == "tg_chat") {
+      long long v; in >> v; chat_mia = v; std::cout << "ok";
+    } else if (c == "tg_comando") {
+      long long chat, data, adesso; int bot; std::string testo;
+      in >> chat >> bot >> data >> adesso;
+      std::getline(in, testo);
+      if (!testo.empty() && testo[0] == ' ') testo.erase(0, 1);
+      Provenienza p = provenienza(chat, chat_mia, bot, data, adesso);
+      if (p == Provenienza::ESTRANEO) {
+        nt.estraneo();
+        std::cout << "estraneo";
+      } else if (p == Provenienza::SCADUTO) {
+        nt.comando_ricevuto(testo + " (arrivato tardi, ignorato)");
+        if (asc.dire_scaduto()) nt.rispondi(COMANDO_TARDI);
+        std::cout << "scaduto";
+      } else {
+        asc.comando_valido();
+        nt.comando_ricevuto(testo);
+        Comando k = capisci(testo, t.modo());
+        std::cout << static_cast<int>(k.a) << ' ';
+        if (std::isnan(k.t)) std::cout << "nan"; else std::cout << k.t;
+      }
+    } else if (c == "tg_risposta") {
+      int a; std::string tv; in >> a >> tv;
+      Comando k; k.a = static_cast<Azione>(a); k.t = num(tv);
+      nt.rispondi(risposta(k, t, ultima, ultima_t));
+      std::cout << "ok";
     } else if (c == "tg_stato") {
       uint32_t ms; in >> ms; std::cout << nt.stato_json(ms);
     } else {

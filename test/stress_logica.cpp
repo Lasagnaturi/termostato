@@ -278,9 +278,59 @@ static void stress_programma(long prove) {
   std::printf("programma: %ld testi provati, %ld storpiati accettati perché ancora validi\n", prove, validi);
 }
 
+// ------------------------------------------------------------------ comandi da Telegram
+static void stress_comandi(long prove) {
+  static const char *pezzi[] = {"accendi", "spegni", "auto", "stato", "21", "21,5", "35", "?", " ", "🔥", "è",
+                                "°C", "manuale", "a", ",", ".", "/start", "@bot", "gradi", "\n", "\xff", "\xc3", "non", "temperatura", "no"};
+  long per_azione[16] = {};
+  long passo = 0;
+  for (; passo < prove; passo++) {
+    std::string s;
+    int n = intero(0, 12);
+    for (int i = 0; i < n; i++) {
+      if (caso() < 0.5) s += pezzi[intero(0, sizeof pezzi / sizeof *pezzi - 1)];
+      else s += static_cast<char>(intero(0, 255));
+    }
+    Modo m = static_cast<Modo>(intero(0, 3));
+    Comando c = capisci(s, m);
+    int a = static_cast<int>(c.a);
+    REGOLA(a >= 1 && a <= static_cast<int>(Azione::NON_CAPITO), "azione non valida");
+    per_azione[a]++;
+    bool con_t = c.a == Azione::ACCENDI || c.a == Azione::TEMPORANEA || c.a == Azione::MANUALE_T;
+    if (con_t && !std::isnan(c.t))
+      REGOLA(c.t >= T_COMANDO_MIN && c.t <= T_COMANDO_MAX && c.t * 2 == std::round(c.t * 2), "temperatura fuori limiti");
+    if (c.a == Azione::TEMPORANEA) REGOLA(m == Modo::AUTOMATICO, "temporanea fuori da Automatico");
+    if (s.find('?') != std::string::npos) REGOLA(c.a == Azione::STATO, "una domanda ha comandato");
+    bool cambia = c.a == Azione::ACCENDI || c.a == Azione::SPENTO || c.a == Azione::AUTOMATICO ||
+                  c.a == Azione::TEMPORANEA || c.a == Azione::MANUALE_T;
+    if (cambia) {  // nessuna parola di negazione (parola intera) in un messaggio che comanda
+      std::string m;
+      for (char ch : s) m += (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+      for (const char *neg : {"non", "no", "niente", "mai"}) {
+        size_t p = 0, l = std::strlen(neg);
+        auto lett = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'); };
+        while ((p = m.find(neg, p)) != std::string::npos) {
+          bool intera = (p == 0 || !lett(m[p - 1])) && (p + l >= m.size() || !lett(m[p + l]));
+          REGOLA(!intera, "una negazione ha comandato");
+          p += l;
+        }
+      }
+    }
+    Termostato t;
+    t.imposta_modo(m);
+    Uscita u;
+    std::string r = risposta(c, t, u, NAN);
+    REGOLA(!r.empty() && r.size() < 600, "risposta vuota o troppo lunga");
+  }
+  std::printf("comandi: %ld messaggi casuali, %ld accendi, %ld spento, %ld non capiti\n", prove,
+              per_azione[static_cast<int>(Azione::ACCENDI)], per_azione[static_cast<int>(Azione::SPENTO)],
+              per_azione[static_cast<int>(Azione::NON_CAPITO)]);
+}
+
 int main() {
   stress_regolazione(60);
   stress_programma(300000);
+  stress_comandi(200000);
   if (g_errori) std::printf("%ld violazioni\n", g_errori);
   else std::printf("nessuna violazione\n");
   return g_errori ? 1 : 0;

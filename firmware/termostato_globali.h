@@ -2,6 +2,7 @@
 // ESPHome dichiara i globals prima di includere i nostri file (i tipi termo:: non sarebbero noti).
 #pragma once
 
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 
 #include "termostato_logica.h"
@@ -11,6 +12,8 @@ inline termo::Storico g_storico;     // 24 h per il grafico
 inline termo::Uscita g_ultima;       // ultimo risultato della regolazione
 inline termo::Notifiche g_notifiche; // Telegram: cosa e quando (l'invio è nello YAML)
 inline std::string g_tg_testo;       // messaggio in viaggio
+inline termo::Ascolto g_ascolto;     // Telegram: quando chiedere i comandi nuovi
+inline int64_t g_chat_mia = 0;       // l'unica chat da cui si accettano comandi
 
 // Perché la centralina si è (ri)avviata, per la notifica di avvio.
 inline const char *motivo_avvio() {

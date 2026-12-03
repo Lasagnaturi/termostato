@@ -18,6 +18,12 @@ smartphone sul Wi-Fi di casa. Niente cloud né account, spesa intorno ai 15 €.
 tempo massimo, pila scarica), quando torna a posto, a fine vacanza e al riavvio, più un riepilogo alle 21.
 Mai a raffica: stesso avviso al massimo ogni 30 minuti, non più di 6 messaggi all'ora.
 
+**Comandi da Telegram**: dalla stessa chat, anche fuori casa, con i pulsanti sotto la chat o scrivendo
+«accendi», «accendi 21», «auto», «spento», «21,5» (in Automatico vale un'ora), «stato». Risponde con lo
+stato vero (per esempio «caldaia spenta: termometro muto»). Le sicurezze restano tutte valide; una domanda
+(«è acceso?») non comanda mai; accetta solo la tua chat; un comando arrivato dopo più di 5 minuti non
+viene eseguito.
+
 ## La pagina
 
 Cinque schede: **Casa** (quadrante, − / + per un'ora, modalità), **Programma** (giorno per giorno, tre
@@ -97,10 +103,13 @@ Con il firmware normale, relè ancora scollegato dalla caldaia, guardando la pag
 - [ ] Telegram: messaggio di prova dalla pagina; poi router acceso ma senza linea → la pagina resta
       reattiva (un tentativo fallito ferma la centralina al massimo qualche secondo, e di rado)
 - [ ] memoria libera mentre parte un messaggio (l'HTTPS chiede ~40 KB): non deve scendere sotto ~30 KB
+- [ ] comandi da Telegram: «accendi 21», «auto», «spento», un numero, «stato» → risposta in ~20 s e pagina
+      aggiornata; scrivere al bot da un altro account → nessuna risposta, «Messaggi da sconosciuti» sale
 - [ ] relè in «safe mode» (la modalità di recupero dopo 10 avvii falliti): col firmware di banco premere
       «Prova safe mode» con la caldaia accesa → col tester il relè deve aprirsi e restare aperto;
       dopo 5 minuti riparte da solo
-- [ ] 24–48 ore vicino alla caldaia, ancora scollegata: grafico, memoria libera, segnali stabili,
+- [ ] 24–48 ore vicino alla caldaia, ancora scollegata: grafico, memoria libera e «blocco più grande»
+      stabili (non devono calare giorno dopo giorno), segnali stabili,
       riepilogo Telegram alle 21
 
 Se Windows non permette di eseguire lo script: `powershell -ExecutionPolicy Bypass -File .\strumenti.ps1 prove`.
@@ -115,6 +124,9 @@ Prima di compilare copia `firmware/secrets.yaml.example` in `firmware/secrets.ya
    `https://api.telegram.org/bot<TOKEN>/getUpdates` e copia il numero dopo `"chat":{"id":`.
 3. Metti token e numero in `secrets.yaml` (`telegram_token`, `telegram_chat_id`) e ricarica il firmware.
 4. Nella pagina, Impostazioni → «Notifiche Telegram» → «Manda un messaggio di prova».
+
+Poi scrivi «stato» al bot: risponde entro una ventina di secondi e da lì compaiono i pulsanti.
+I comandi si possono spegnere dalla pagina («Comandi dalla chat: No»).
 
 Con i due campi vuoti le notifiche restano disattivate. Sul banco di prova gli scenari generano avvisi veri:
 se non li vuoi, metti «Spente» prima di lanciarli.
