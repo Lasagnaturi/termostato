@@ -50,9 +50,9 @@ function evaluate() {
   s.timeOk = !flags.noTime;
   s.connected = !flags.off;
   var muto = now - s.lastSeen > s.settings.timeout * MIN;
-  if (muto) s.fault = { code: 'muto', title: 'Termometro muto', text: 'Nessun dato da più di ' + s.settings.timeout + ' minuti: caldaia spenta per sicurezza. Controlla la pila del termometro.' };
-  else if (s.temp < 0 || s.temp > 45) s.fault = { code: 'scala', title: 'Temperatura fuori scala', text: 'Il valore letto non è credibile: caldaia spenta per sicurezza.' };
-  else if (flags.maxOn) s.fault = { code: 'maxon', title: 'Tempo massimo superato', text: 'Caldaia accesa per più di ' + s.settings.maxOn + ' ore di fila: spenta per sicurezza. Riparte cambiando modalità.' };
+  if (muto) s.fault = { code: 'muto' };
+  else if (s.temp < 0 || s.temp > 45) s.fault = { code: 'scala' };
+  else if (flags.maxOn) s.fault = { code: 'maxon' };
   else s.fault = null;
   var t = window.Termostato.target(s).t;
   if (s.fault || t == null) s.heating = false;

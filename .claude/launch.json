@@ -4,8 +4,24 @@
     {
       "name": "anteprima",
       "runtimeExecutable": "python",
-      "runtimeArgs": ["-m", "http.server", "8123", "--bind", "127.0.0.1", "--directory", "web"],
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8123",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        "web"
+      ],
       "port": 8123
+    },
+    {
+      "name": "finta",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "test/finta_centralina.py"
+      ],
+      "port": 8080
     }
   ]
 }

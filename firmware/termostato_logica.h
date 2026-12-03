@@ -259,14 +259,20 @@ inline const char *nome_guasto(Guasto g) {
   return n[static_cast<int>(g)];
 }
 
-// Stato compatto per la pagina, es. {"m":"auto","f":"prog","l":"G","r":20.5,"g":"","c":1,"tr":0}
-inline std::string stato_json(const Termostato &t, const Uscita &u) {
+// Stato compatto per la pagina, es.
+// {"m":"auto","f":"prog","l":"G","r":20.5,"g":"","c":1,"tr":0,"o":1,"a":12}
+//   m modalità, f fonte, l livello, r richiesta (null = nessuna), g guasto, c caldaia accesa,
+//   tr secondi rimasti della temporanea, o orologio valido, a secondi dall'ultimo dato (-1 = mai)
+inline std::string stato_json(const Termostato &t, const Uscita &u, const Ingressi &in) {
   char r[12] = "null";
   if (!std::isnan(u.richiesta)) std::snprintf(r, sizeof r, "%.1f", u.richiesta);
-  char b[160];
-  std::snprintf(b, sizeof b, "{\"m\":\"%s\",\"f\":\"%s\",\"l\":\"%s\",\"r\":%s,\"g\":\"%s\",\"c\":%d,\"tr\":%u}",
-                nome_modo(t.modo()), nome_fonte(u.fonte), u.livello ? std::string(1, u.livello).c_str() : "", r,
-                nome_guasto(u.guasto), u.rele ? 1 : 0, static_cast<unsigned>(u.temporanea_resta_s));
+  long eta = in.lettura ? static_cast<long>(static_cast<uint32_t>(in.ora_ms - in.lettura_ms) / 1000) : -1;
+  char l[2] = {u.livello, 0};
+  char b[192];
+  std::snprintf(b, sizeof b,
+                "{\"m\":\"%s\",\"f\":\"%s\",\"l\":\"%s\",\"r\":%s,\"g\":\"%s\",\"c\":%d,\"tr\":%u,\"o\":%d,\"a\":%ld}",
+                nome_modo(t.modo()), nome_fonte(u.fonte), l, r, nome_guasto(u.guasto), u.rele ? 1 : 0,
+                static_cast<unsigned>(u.temporanea_resta_s), in.orologio ? 1 : 0, eta);
   return b;
 }
 

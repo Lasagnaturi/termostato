@@ -116,7 +116,7 @@ script:
             c.set_option("Automatico");
             c.perform();
           }
-          auto s = termo::stato_json(g_logica, u);
+          auto s = termo::stato_json(g_logica, u, in);
           if (s != id(stato).state) id(stato).publish_state(s);
 
 interval:

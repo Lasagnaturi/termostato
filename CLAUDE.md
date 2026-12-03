@@ -100,14 +100,27 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   Segnale termometro, Segnale Wi-Fi, In funzione da, Memoria libera, Caldaia accesa oggi (s);
   binary_sensor Caldaia accesa; Indirizzo IP, Rete Wi-Fi, Versione.
 - **Stato** (JSON): `{"m":"auto|manuale|spento|vacanza","f":"prog|temp|manuale|vacanza|riserva|","l":"G|R|N|",
-  "r":20.5|null,"g":"|muto|scala|maxon","c":0|1,"tr":<secondi rimasti della temporanea>}`.
+  "r":20.5|null,"g":"|muto|scala|maxon","c":0|1,"tr":<secondi rimasti della temporanea>,
+  "o":<ora valida 0|1>,"a":<secondi dall'ultimo dato del termometro, -1 = mai>}`.
+  I testi degli avvisi (codice `g`) li scrive la pagina (`faultText` in `termostato.js`).
 - **Storico**: `300;<epoch ultimo punto o 0>;` + 4 caratteri base64url per punto (vedi `Storico` nel `.h`).
-- Prossimo passo software: in `termostato.js` il collegamento a ESPHome (eventi `/events` + chiamate REST)
-  al posto di `simulazione.js`, provato con una finta centralina in Python.
+
+## Collegamento pagina ↔ ESPHome (3/12/2026)
+
+- `esphome()` in `termostato.js`, usato quando non c'è `window.TermostatoBackend` (cioè fuori dall'anteprima).
+- Stati: `EventSource('/events')`, eventi `state` con `id` = `"dominio/Nome entità"` (nomi dello YAML: se si
+  rinomina un'entità va cambiata anche la pagina). Ping ogni 10 s: senza notizie per 25 s riapre la connessione.
+- Comandi: `POST /dominio/Nome/azione`, corpo form (`value=` per number/text/datetime, `option=` per select,
+  `press` per il button). Vacanza = Temperatura vacanza → Fine vacanza (`YYYY-MM-DD HH:MM:SS`, ora locale) → Modalità.
+- `test/finta_centralina.py` (`.\strumenti.ps1 finta`, http://localhost:8080): stesso protocollo, stessi
+  formati di Stato e Storico, regolazione semplificata; `POST /finta/muto|ora|scala` accende e spegne i guasti.
+  Provato il 3/12/2026: temporanea, Riprendi, modalità, grafico, termometro muto, ora mancante,
+  impostazioni, programma, vacanza; anteprima con `simulazione.js` ancora funzionante.
+- Da verificare sulla centralina vera: autenticazione digest con EventSource/fetch, ora locale di «Fine vacanza».
 
 ## Strumenti (tutto dentro la cartella del progetto)
 
-- `.\strumenti.ps1 installa | prove | config | compila | carica | log` — vedi il file.
+- `.\strumenti.ps1 installa | prove | config | compila | carica | log | finta` — vedi il file.
   `.venv\` (ESPHome + compilatore Zig, ~0,5 GB) e `.tools\` (ESP-IDF, cache, ~3 GB) sono ignorati da git.
 - Senza `strumenti.ps1` ESPHome mette ESP-IDF in `AppData\Local\esphome`: usare sempre lo script
   (imposta `ESPHOME_ESP_IDF_PREFIX` ecc.). ESP-IDF non compila da Git Bash (MSYS): usare PowerShell.

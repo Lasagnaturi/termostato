@@ -6,7 +6,8 @@
 #   .\strumenti.ps1 compila    compila il firmware
 #   .\strumenti.ps1 carica     compila e carica sulla centralina (USB o Wi-Fi)
 #   .\strumenti.ps1 log        mostra i messaggi della centralina
-param([Parameter(Mandatory = $true)][ValidateSet('installa', 'prove', 'config', 'compila', 'carica', 'log')][string]$azione)
+#   .\strumenti.ps1 finta      finta centralina sul PC per provare la pagina (http://localhost:8080)
+param([Parameter(Mandatory = $true)][ValidateSet('installa', 'prove', 'config', 'compila', 'carica', 'log', 'finta')][string]$azione)
 
 $ErrorActionPreference = 'Stop'
 $radice = $PSScriptRoot
@@ -40,4 +41,5 @@ switch ($azione) {
   'compila' { & $py -m esphome compile $yaml }
   'carica' { & $py -m esphome run $yaml }
   'log' { & $py -m esphome logs $yaml }
+  'finta' { & $py (Join-Path $radice 'test\finta_centralina.py') }
 }

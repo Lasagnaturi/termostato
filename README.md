@@ -39,7 +39,11 @@ Tutti gli strumenti (ESPHome, compilatore) si installano **dentro la cartella de
 .\strumenti.ps1 prove       # prove automatiche della logica e delle sicurezze
 .\strumenti.ps1 compila     # compila il firmware
 .\strumenti.ps1 carica      # compila e carica sulla centralina
+.\strumenti.ps1 finta       # finta centralina sul PC: la pagina vera su http://localhost:8080
 ```
+
+La finta centralina (`test/finta_centralina.py`, solo Python) risponde come il firmware: serve a provare
+la pagina e i comandi senza hardware. I guasti si simulano con `POST /finta/muto`, `/finta/ora`, `/finta/scala`.
 
 Se Windows non permette di eseguire lo script: `powershell -ExecutionPolicy Bypass -File .\strumenti.ps1 prove`.
 
@@ -53,6 +57,7 @@ Prima di compilare copia `firmware/secrets.yaml.example` in `firmware/secrets.ya
 | `firmware/termostato.yaml` | firmware ESPHome: sensori, relè, impostazioni, pagina |
 | `firmware/termostato_logica.h` | logica e sicurezze, indipendenti da ESPHome |
 | `test/test_logica.cpp` | prove della logica sul PC |
+| `test/finta_centralina.py` | finta centralina per provare la pagina sul PC |
 | `web/termostato.css`, `web/termostato.js` | la pagina, inclusa nel firmware |
 | `web/simulazione.js`, `web/anteprima.html` | solo per la prova con dati finti |
 | `strumenti.ps1` | installazione, prove, compilazione, caricamento |

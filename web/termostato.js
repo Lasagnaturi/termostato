@@ -1,6 +1,7 @@
 /* Cronotermostato: interfaccia web.
    Nel firmware: servito da web_server (css_include / js_include), sostituisce la pagina standard.
-   Nell'anteprima: simulazione.js fornisce window.TermostatoBackend con dati finti.
+   Nell'anteprima: simulazione.js fornisce window.TermostatoBackend con dati finti;
+   altrimenti si collega a ESPHome (funzione esphome() in fondo; provala con .\strumenti.ps1 finta).
 
    Contratto con il backend:
      backend.connect(cb)   cb(stato) a ogni aggiornamento
@@ -204,10 +205,16 @@ function bar(day, markMin) {
 var HOURS = '<div class="t-hours"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>';
 
 /* ---------- avvisi ---------- */
+function faultText(code) {   // codici del campo "g" di Stato (termostato_logica.h)
+  if (code === 'muto') return ['Termometro muto', 'Nessun dato da più di ' + S.settings.timeout + ' minuti: caldaia spenta per sicurezza. Controlla la pila del termometro.'];
+  if (code === 'scala') return ['Temperatura fuori scala', 'Il valore letto non è credibile: caldaia spenta per sicurezza.'];
+  if (code === 'maxon') return ['Tempo massimo superato', 'Caldaia accesa per più di ' + S.settings.maxOn + ' ore di fila: spenta per sicurezza. Riparte cambiando modalità.'];
+  return ['Sicurezza attiva', 'Caldaia spenta per sicurezza.'];
+}
 function alerts() {
   var h = '';
   if (!S.connected) h += '<div class="t-alert" role="alert">' + icon('alert') + '<div><b>Centralina non raggiungibile</b>I dati mostrati potrebbero essere vecchi.</div></div>';
-  if (S.fault) h += '<div class="t-alert" role="alert">' + icon('alert') + '<div><b>' + esc(S.fault.title) + '</b>' + esc(S.fault.text) + '</div></div>';
+  if (S.fault) { var f = faultText(S.fault.code); h += '<div class="t-alert" role="alert">' + icon('alert') + '<div><b>' + f[0] + '</b>' + esc(f[1]) + '</div></div>'; }
   if (!S.timeOk && S.mode === 'auto') h += '<div class="t-alert info">' + icon('info') + '<div><b>Ora non sincronizzata</b>Il programma è sospeso: tengo ' + fDeg(S.settings.riserva) + ' finché torna Internet.</div></div>';
   return h;
 }
@@ -611,12 +618,136 @@ function start() {
   document.addEventListener('pointercancel', function () { ui.pressing = false; });
   main.addEventListener('focusout', function () { if (ui.dirty) setTimeout(render, 0); });
 
-  backend = window.TermostatoBackend;
-  if (!backend) {
-    main.innerHTML = '<div class="t-alert" role="alert">' + icon('alert') + '<div><b>Collegamento non disponibile</b>Il collegamento al firmware ESPHome non è ancora stato scritto.</div></div>';
-    return;
-  }
+  backend = window.TermostatoBackend || esphome();   // anteprima: simulazione.js; centralina: ESPHome
   backend.connect(function (st) { S = st; render(); });
+}
+
+/* ---------- collegamento a ESPHome (web_server v3) ----------
+   Stati: EventSource su /events, eventi "state" con id "dominio/Nome entità" (nomi dello YAML).
+   Comandi: POST /dominio/Nome/azione con corpo form (value= / option=). */
+function esphome() {
+  var st = {
+    temp: null, hum: null, batt: null, lastSeen: null, bleRssi: null, heating: false, mode: 'auto',
+    manualSet: 20, override: null, levels: { G: 20.5, R: 18, N: 17 }, program: '', vacanza: { until: 0, temp: 12 },
+    settings: { ist: 0.3, maxOn: 4, timeout: 5, riserva: 17 }, timeOk: false, now: Date.now(), fault: null,
+    diag: {}, connected: false, history: null
+  };
+  var MODE_IN = { Automatico: 'auto', Manuale: 'manuale', Spento: 'spento', Vacanza: 'vacanza' };
+  var MODE_OUT = { auto: 'Automatico', manuale: 'Manuale', spento: 'Spento', vacanza: 'Vacanza' };
+  var NUM = {   // number: dove va nello stato · chiave del comando 'set'
+    'Giorno': ['levels', 'G', 'lv.G'], 'Ridotta': ['levels', 'R', 'lv.R'], 'Notte': ['levels', 'N', 'lv.N'],
+    'Differenziale': ['settings', 'ist', 'set.ist'], 'Tempo massimo acceso': ['settings', 'maxOn', 'set.maxOn'],
+    'Termometro muto dopo': ['settings', 'timeout', 'set.timeout'], 'Temperatura senza ora': ['settings', 'riserva', 'set.riserva'],
+    'Temperatura vacanza': ['vacanza', 'temp']
+  };
+  var SENS = {
+    'Temperatura': function (v) { st.temp = v; }, 'Umidità': function (v) { st.hum = v; },
+    'Batteria termometro': function (v) { st.batt = v; }, 'Segnale termometro': function (v) { st.bleRssi = v; },
+    'Segnale Wi-Fi': function (v) { st.diag.wifi = v; }, 'In funzione da': function (v) { st.diag.uptime = v; },
+    'Memoria libera': function (v) { st.diag.heap = v; }, 'Caldaia accesa oggi': function (v) { st.diag.onToday = v; }
+  };
+  var cb, es, last = 0, ready = false, queued = false;
+
+  function num(v) { var x = parseFloat(v); return isFinite(x) ? x : null; }
+  function localTs(txt) {   // "2026-12-24 18:00:00" (ora locale della centralina)
+    var p = String(txt).split(/[- :]/).map(Number);
+    return p.length < 6 || !p[0] ? 0 : new Date(p[0], p[1] - 1, p[2], p[3], p[4], p[5]).getTime();
+  }
+  function localTxt(ts) {
+    var d = new Date(ts);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':00';
+  }
+  function history(txt) {
+    var p = String(txt).split(';');
+    if (p.length < 3) return null;
+    var A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    var c = function (i) { return A.indexOf(p[2][i]) * 64 + A.indexOf(p[2][i + 1]); };
+    var H = { step: +p[0] || 300, end: +p[1] ? +p[1] * 1000 : Date.now(), t: [], s: [], h: [] };
+    for (var i = 0; i + 4 <= p[2].length; i += 4) {
+      var t = c(i), r = c(i + 2);
+      H.t.push(t === 4095 ? null : (t - 100) / 10);
+      H.s.push(r >> 1 === 2047 ? null : ((r >> 1) - 100) / 10);
+      H.h.push(r & 1);
+    }
+    return H;
+  }
+  function stato(txt) {
+    var j; try { j = JSON.parse(txt); } catch (e) { return; }
+    var now = Date.now();
+    st.mode = j.m || st.mode;
+    st.timeOk = !!j.o;
+    st.lastSeen = j.a >= 0 ? now - j.a * 1000 : null;
+    st.override = j.f === 'temp' && j.r != null ? { temp: j.r, until: now + (j.tr || 0) * 1000 } : null;
+    st.fault = j.g ? { code: j.g } : null;
+    ready = true;
+  }
+  function apply(d) {
+    var id = String(d.id || ''), k = id.indexOf('/'), dom = id.slice(0, k), name = id.slice(k + 1), v = d.value;
+    if (dom === 'sensor' && SENS[name]) SENS[name](num(v));
+    else if (dom === 'binary_sensor' && name === 'Caldaia accesa') st.heating = !!v;
+    else if (dom === 'text_sensor') {
+      if (name === 'Stato') stato(v);
+      else if (name === 'Storico') st.history = history(v);
+      else if (name === 'Indirizzo IP') st.diag.ip = v;
+      else if (name === 'Rete Wi-Fi') st.diag.net = v ? 'casa' : 'riserva';
+      else if (name === 'Versione') st.diag.version = v;
+    }
+    else if (dom === 'select' && name === 'Modalità') st.mode = MODE_IN[v] || st.mode;
+    else if (dom === 'text' && name === 'Programma') st.program = v;
+    else if (dom === 'datetime' && name === 'Fine vacanza') st.vacanza.until = localTs(v);
+    else if (dom === 'number' && name === 'Manuale') { if (num(v) != null) st.manualSet = num(v); }
+    else if (dom === 'number' && NUM[name]) { if (num(v) != null) st[NUM[name][0]][NUM[name][1]] = num(v); }
+  }
+  function emit() {   // un solo disegno per raffica di eventi
+    if (queued || !cb || !ready) return;
+    queued = true;
+    setTimeout(function () { queued = false; st.now = Date.now(); cb(st); }, 30);
+  }
+  function open() {
+    if (es) es.close();
+    es = new EventSource('/events');
+    last = Date.now();
+    es.addEventListener('ping', function () { last = Date.now(); st.connected = true; emit(); });
+    es.addEventListener('state', function (e) {
+      last = Date.now(); st.connected = true;
+      try { apply(JSON.parse(e.data)); } catch (x) { return; }
+      emit();
+    });
+    es.onerror = function () { st.connected = false; emit(); };
+  }
+  /* ESPHome manda un ping ogni 10 s: senza notizie per 25 s la connessione è morta, si riapre */
+  setInterval(function () {
+    if (Date.now() - last > 25000) { st.connected = false; emit(); open(); }
+    else emit();   // aggiorna orologio, «ultimo dato» e tempo rimasto della temporanea
+  }, 5000);
+
+  function post(dom, name, action, args) {
+    return fetch('/' + dom + '/' + encodeURIComponent(name) + '/' + action, {
+      method: 'POST', body: new URLSearchParams(args || {}), credentials: 'same-origin'
+    }).then(function (r) { if (!r.ok) throw new Error(r.status); return true; })
+      .catch(function () { toast('Comando non arrivato alla centralina'); return false; });
+  }
+  function setNum(name, v) { return post('number', name, 'set', { value: String(v) }); }
+  function setMode(m) { return post('select', 'Modalità', 'set', { option: MODE_OUT[m] }); }
+
+  return {
+    connect: function (f) { cb = f; open(); },
+    send: function (cmd, a) {
+      if (cmd === 'mode') setMode(a);
+      else if (cmd === 'manual') setNum('Manuale', a);
+      else if (cmd === 'override') setNum('Temporanea', a);
+      else if (cmd === 'cancelOverride') post('button', 'Riprendi programma', 'press');
+      else if (cmd === 'program') post('text', 'Programma', 'set', { value: a });
+      else if (cmd === 'set') {
+        for (var n in NUM) if (NUM[n][2] === a.key) setNum(n, a.value);
+      }
+      else if (cmd === 'vacation')   // in ordine: prima temperatura e fine, poi la modalità (si ferma al primo errore)
+        setNum('Temperatura vacanza', a.temp)
+          .then(function (ok) { return ok && post('datetime', 'Fine vacanza', 'set', { value: localTxt(a.until) }); })
+          .then(function (ok) { return ok && setMode('vacanza'); });
+      else if (cmd === 'endVacation') setMode('auto');
+    }
+  };
 }
 
 window.Termostato = { parseProgram: parseProgram, serialize: serialize, normalize: normalize, target: target, levelAt: levelAt };
