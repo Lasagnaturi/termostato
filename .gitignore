@@ -1,0 +1,7 @@
+# Segreti: mai nel repository
+secrets.yaml
+
+# File generati da ESPHome
+.esphome/
+**/.pioenvs/
+**/.piolibdeps/

@@ -1,0 +1,92 @@
+# Cronotermostato senza fili (ESPHome)
+
+Progetto personale, separato da tutto il resto. Obiettivo: termostato per la caldaia con
+programmazione settimanale e controllo dallo smartphone, spesa sotto ~10–15 €, niente cloud né account.
+
+## Architettura
+
+- **Centralina** vicino alla caldaia: ESP32-C3 SuperMini (TENSTAR ROBOT), alimentata da caricatore USB-C 5 V.
+- **Termometro** dove si vuole in casa: Xiaomi LYWSD03MMC (CR2032) con firmware **PVVX**
+  (formato «Custom»), letto via Bluetooth con `pvvx_mithermometer` di ESPHome.
+- **Relè** sui due fili del termostato ambiente (TA) della caldaia.
+- **Firmware**: ESPHome, framework **ESP-IDF**, Bluetooth in ascolto passivo.
+- **Interfaccia**: `web_server` di ESPHome (v3) sul Wi-Fi di casa (`http://termostato.local`);
+  pagina personalizzata solo se quella integrata non basta.
+- **Telegram** (opzionale): notifiche via `http_request` — eventi e riepilogo giornaliero, non a raffica.
+  Token e chat id solo in `secrets.yaml` (mai nel repository).
+
+## Materiale ordinato (AliExpress, 30/11/2026, ~15 €)
+
+| Pezzo | Note |
+|---|---|
+| ESP32-C3 SuperMini TENSTAR | piedini da saldare |
+| Xiaomi Mijia Thermometer 2 (LYWSD03MMC), MI-Fans Store | con batteria |
+| Modulo relè 1 canale STLXY **5V rosso** (trigger alto/basso, ponticello) | morsettiere a vite per comando e contatti |
+| Scatola ABS 50×80×26 mm | fori per USB e fili |
+| Connettore impermeabile 2 pin | verso i fili liberi della caldaia |
+
+Mancano eventualmente: fili per collegare ESP e relè (saldati o Dupont femmina con un capo tagliato).
+Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~2 €, stesso firmware.
+
+## Collegamenti
+
+| Relè | ESP32-C3 |
+|---|---|
+| DC+ | 5V |
+| DC− | GND |
+| IN | GPIO4 |
+
+- Ponticello del relè su **H** (comando alto).
+- Contatti: **COM** e **NO** ai due fili della caldaia; **NC** libero.
+- Evitare GPIO2, 8, 9 (strapping del C3).
+- Prima di collegare: verificare che i due fili liberi della caldaia siano i TA e che siano a bassa
+  tensione (tester); 230 V → collegamento da tecnico.
+
+## Requisiti del firmware
+
+- Programma settimanale giorno per giorno (vedi «Interfaccia»),
+  modalità automatico / manuale / spento, vacanza; impostazioni salvate (`restore_value`).
+- **Sicurezze (prima regola)**:
+  - termometro muto per N minuti (es. 5) o valore fuori scala → relè aperto;
+  - relè `restore_mode: ALWAYS_OFF` all'avvio; contatto NO (guasto = caldaia spenta);
+  - tempo massimo acceso opzionale (es. 4 h); watchdog.
+- **Funziona senza Wi-Fi**: `reboot_timeout: 0s` sotto `wifi` e `api` (o niente `api`);
+  rete propria di riserva (`ap:`) con la stessa pagina su `192.168.4.1`.
+- **Ora**: da SNTP; senza ora (riavvio senza Internet) → temperatura di riserva fissa.
+  DS3231 non ordinato.
+- SuperMini con Wi-Fi debole: provare `output_power: 8.5dB`.
+- Pagina con memoria libera e segnale Wi-Fi/Bluetooth per la diagnosi.
+
+## Interfaccia (decisioni del 3/12/2026)
+
+- Pagina propria in `web/` (`termostato.css` + `termostato.js`), servita da `web_server` v3 con
+  `css_include` / `js_include` (nessuna risorsa esterna: deve funzionare anche su `192.168.4.1`).
+  `web/simulazione.js` + `web/anteprima.html` = prototipo con dati finti, mai nel firmware.
+- Schede: Casa · Programma · Grafico · Vacanza · Impostazioni (con diagnosi).
+- Modalità: Automatico / Manuale / Spento, più Vacanza (fino a data e ora, poi torna in Automatico).
+- Programma **giorno per giorno** con «Copia su…»; **tre livelli** Giorno / Notte / Ridotta con
+  temperatura unica per livello; max 6 fasce al giorno, la prima sempre alle 00:00, passi di 15 min.
+- Programma salvato come testo unico (≤ 216 caratteri), giorni Lun→Dom separati da `|`,
+  fasce `HHMM` + lettera livello: es. `0000N0630G0830R1730G2230N|…`.
+- In Automatico, − / + valgono **1 ora** (ogni tocco riparte da un'ora), poi si torna al programma;
+  pulsante «Riprendi programma» per annullare prima.
+- Invio delle modifiche dopo ~1,5 s dall'ultimo tocco (meno scritture in memoria).
+- Scheda **Grafico** (3/12/2026): ultime 6 / 12 / 24 h di temperatura, temperatura impostata
+  (tratteggio a gradini) e fasce con caldaia accesa; minima, massima, media, tempo acceso.
+  Storico in RAM della centralina, un punto ogni 5 min (288 punti), perso al riavvio;
+  da esporre con un `text_sensor` a codifica compatta (da definire nella fase 2).
+
+## Passi
+
+1. Arrivo materiale: PVVX sul termometro (Chrome / Bluefy su iPhone, `pvvx.github.io/ATC_MiThermometer/TelinkMiFlasher.html`).
+2. Firmware di prova (BLE + Wi-Fi + pagina + un messaggio Telegram), 24–48 h vicino alla caldaia.
+3. Firmware completo, prove delle sicurezze a banco (togliere la pila al termometro, ecc.).
+4. Collegamento alla caldaia.
+
+## Regole
+
+- `secrets.yaml` (Wi-Fi, token Telegram, password) mai nel repository.
+- Il repository è **pubblico** sul GitHub personale del proprietario: niente dati personali, percorsi
+  del PC o riferimenti ad altri ambiti nei file; identità git e chiave SSH solo in `.git/config`.
+- Commit e push solo quando il proprietario lo chiede.
+- Testi dell'interfaccia in italiano.
