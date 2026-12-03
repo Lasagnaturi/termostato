@@ -27,6 +27,8 @@ static double caso() { return std::uniform_real_distribution<double>(0, 1)(rng);
 static int intero(int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); }
 static float passi(float a, float b, float p) { return a + p * intero(0, static_cast<int>((b - a) / p + 0.5f)); }
 
+static bool ha(const std::string &s, const char *x) { return s.find(x) != std::string::npos; }
+
 static std::string programma_casuale() {
   std::string s;
   for (int d = 0; d < 7; d++) {
@@ -58,6 +60,19 @@ static void stress_regolazione(long giorni) {
   uint32_t acceso_da = 0;
   long accensioni = 0, blocchi = 0, muti = 0, scale = 0, passi_accesi = 0;
   Storico st;
+  // notifiche: Telegram che a volte sbaglia o non risponde, Wi-Fi che a volte manca
+  Notifiche nt;
+  nt.configurate = true;
+  nt.avvio("prova");
+  float pila = 100;
+  long rete_giu = 0, messi = 0, inviati = 0, ignorati = 0;
+  std::string ultimo_msg = nt.ultimo();
+  uint32_t invii[64] = {};
+  int n_invii = 0;
+  uint32_t ultimo_avviso[4] = {};
+  bool avviso_visto[4] = {};
+  uint32_t muto_da = 0;          // da quando il termometro è muto (dopo almeno un dato)
+  bool muto_on = false, muto_avvisato = false;
 
   for (long passo = 0; passo < N; passo++) {
     ms += PASSO_MS;
@@ -148,6 +163,53 @@ static void stress_regolazione(long giorni) {
       REGOLA(s.size() - pv - 1 == static_cast<size_t>(st.punti()) * 4 && st.punti() <= Storico::N, "Storico di lunghezza errata");
     }
 
+    // --- notifiche (dopo la regolazione, come nel firmware)
+    pila = caso() < 0.00002 ? 100.0f : pila - 0.0001f;
+    if (caso() < 0.00005) nt.imposta_attive(!nt.attive());
+    nt.passo(t, u, in, modo_prima, pila);
+    bool muto_ora = u.guasto == Guasto::MUTO && lettura;
+    if (muto_ora && !muto_on) muto_da = ms, muto_avvisato = false;
+    muto_on = muto_ora;
+    if (nt.ultimo() != ultimo_msg) {  // nuovo avviso deciso a questo passo
+      ultimo_msg = nt.ultimo();
+      messi++;
+      int k = ha(ultimo_msg, "Termometro muto") ? 1 : ha(ultimo_msg, "valore impossibile") ? 2
+            : ha(ultimo_msg, "di fila") ? 3 : 0;
+      if (k == 1) REGOLA(u.guasto == Guasto::MUTO && lettura, "avviso «muto» senza termometro muto");
+      if (k == 2) REGOLA(u.guasto == Guasto::FUORI_SCALA, "avviso «valore impossibile» senza valore assurdo");
+      if (k == 3) REGOLA(u.guasto == Guasto::TEMPO_MASSIMO, "avviso «tempo massimo» senza blocco");
+      if (ha(ultimo_msg, "di nuovo regolare")) REGOLA(u.guasto == Guasto::NESSUNO, "«di nuovo regolare» con un guasto");
+      if (k) {
+        REGOLA(!avviso_visto[k] || ms - ultimo_avviso[k] >= Notifiche::RIPETI_MS, "stesso avviso prima di 30 minuti");
+        avviso_visto[k] = true, ultimo_avviso[k] = ms;
+      }
+      if (k == 1) muto_avvisato = true;
+    }
+    // un termometro muto che dura oltre 30 minuti (+ margine) deve essere stato avvisato
+    if (muto_ora) REGOLA(muto_avvisato || ms - muto_da < Notifiche::RIPETI_MS + 2 * 60000, "termometro muto a lungo mai avvisato");
+    if (rete_giu > 0) rete_giu--;
+    else if (caso() < 0.0002) rete_giu = intero(1, 5000);  // fino a ~14 ore senza Internet
+    std::string m;
+    if (rete_giu == 0 && nt.da_inviare(ms, m)) {
+      REGOLA(!m.empty(), "messaggio vuoto");
+      double r = caso();
+      if (r < 0.9) {
+        nt.esito(true, ms, 200);
+        inviati++;
+        invii[n_invii++ % 64] = ms;
+        int recenti = 0;
+        for (int i = 0; i < 64 && i < n_invii; i++) recenti += ms - invii[i] < Notifiche::ORA_MS;
+        REGOLA(recenti <= Notifiche::MAX_ORA, "più di 6 messaggi in un'ora");
+      } else if (r < 0.95) {
+        nt.esito(false, ms, 429);
+      } else {
+        ignorati++;  // nessuna risposta: deve scadere da solo
+      }
+    }
+    REGOLA(nt.in_coda() <= Notifiche::MAX_CODA, "coda delle notifiche oltre il limite");
+    std::string tj = nt.stato_json(ms);
+    REGOLA(tj.front() == '{' && tj.back() == '}', "stato Telegram troncato");
+
     accensioni += u.rele && !rele_prima;
     passi_accesi += u.rele;
     blocchi += u.guasto == Guasto::TEMPO_MASSIMO && !bloccato_prima;
@@ -158,6 +220,20 @@ static void stress_regolazione(long giorni) {
   std::printf("regolazione: %ld giorni, %ld passi, %ld accensioni, caldaia accesa %.0f%% del tempo,\n"
               "  %ld blocchi per tempo massimo, %ld passi con termometro muto, %ld con valore fuori scala\n",
               giorni, N, accensioni, 100.0 * passi_accesi / N, blocchi, muti, scale);
+  // alla fine: rete e Telegram a posto → la coda si svuota (non resta mai bloccata)
+  {
+    long passo = N;
+    nt.imposta_attive(true);
+    for (int k = 0; k < 6; k++) nt.prova();
+    std::string m;
+    for (int i = 0; i < 3 * 360; i++) {  // 3 ore a passi di 10 s
+      ms += 10000;
+      if (nt.da_inviare(ms, m)) nt.esito(true, ms, 200), inviati++;
+    }
+    REGOLA(nt.in_coda() == 0, "coda delle notifiche bloccata");
+  }
+  std::printf("notifiche: %ld avvisi decisi (%.1f al giorno), %ld inviati, %ld senza risposta\n", messi,
+              static_cast<double>(messi) / giorni, inviati, ignorati);
 }
 
 // ------------------------------------------------------------------ lettore del programma

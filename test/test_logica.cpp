@@ -2,6 +2,7 @@
 #include "../firmware/termostato_logica.h"
 
 #include <cstdio>
+#include <vector>
 
 using namespace termo;
 
@@ -257,6 +258,246 @@ static void testi() {
   VERIFICA(s.testo().size() == 6 + Storico::N * 4);
 }
 
+// ---------------------------------------------------------------- notifiche
+// Termostato + notifiche a passi di 10 s, come nel firmware. Il tempo reale degli invii = ms.
+struct Sim {
+  Termostato t;
+  Notifiche n;
+  uint32_t ms = 0;
+  int giorno = 0, min0 = 7 * 60;  // giorno e ora a ms = 0
+  bool orologio = true, lettura = true, nuovi = true;  // nuovi = arriva un dato a ogni passo
+  float temp = 20.0f, pila = 80.0f;
+  uint32_t lettura_ms = 0;
+  Uscita u;
+  Sim() { n.configurate = true; }
+  void per(uint32_t durata) {
+    uint32_t fine = ms + durata;
+    while (ms < fine) ms += 10000, passo();
+  }
+  void passo() {
+    Ingressi in;
+    in.ora_ms = ms;
+    in.orologio = orologio;
+    int m = min0 + static_cast<int>(ms / 60000);
+    in.giorno = (giorno + m / 1440) % 7;
+    in.minuto = m % 1440;
+    in.epoch = 1800000000LL + ms / 1000;
+    if (lettura && nuovi) lettura_ms = ms;
+    in.lettura = lettura;
+    in.temperatura = temp;
+    in.lettura_ms = lettura_ms;
+    Modo prima = t.modo();
+    u = t.passo(in);
+    n.passo(t, u, in, prima, pila);
+  }
+  int invia() {  // Telegram risponde subito 200 a tutto quello che può partire
+    std::string s;
+    int k = 0;
+    while (n.da_inviare(ms, s)) n.esito(true, ms, 200), k++, testi.push_back(s);
+    return k;
+  }
+  std::vector<std::string> testi;
+};
+static bool ha(const std::string &s, const char *x) { return s.find(x) != std::string::npos; }
+
+static void notifiche() {
+  CASO("notifiche: appena acceso il termometro non è ancora «muto»");
+  {
+    Sim s;
+    s.lettura = false;
+    s.per(4 * MIN);
+    VERIFICA(s.n.in_coda() == 0);
+    s.per(2 * MIN);
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "Termometro muto da più di 5 min"));
+    VERIFICA(ha(s.n.ultimo(), "07:05 · "));  // orario dell'evento davanti
+    VERIFICA(s.invia() == 1);
+
+    CASO("notifiche: ritorno alla normalità dopo 1 minuto, una volta sola");
+    s.lettura = true;
+    s.per(30000);
+    VERIFICA(s.n.in_coda() == 0);
+    s.per(40000);
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "di nuovo regolare (20,0 °C)"));
+    s.invia();
+
+    CASO("notifiche: stesso avviso non prima di 30 minuti (e il ritorno taciuto)");
+    s.nuovi = false;  // il termometro smette di nuovo
+    s.per(6 * MIN);
+    VERIFICA(s.u.guasto == Guasto::MUTO && s.n.in_coda() == 0);
+    s.nuovi = true;
+    s.per(2 * MIN);
+    VERIFICA(s.n.in_coda() == 0);
+    s.per(30 * MIN);
+    s.nuovi = false;
+    s.per(6 * MIN);
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "Termometro muto"));
+  }
+
+  CASO("notifiche: guasto che torna entro 30 minuti e RESTA → avviso rimandato, non perso");
+  {
+    Sim s;
+    s.lettura = false;
+    s.per(6 * MIN);  // «muto» alle 07:05 (310 s)
+    s.lettura = true;
+    s.per(2 * MIN);  // «di nuovo regolare»
+    VERIFICA(s.invia() == 2);
+    s.nuovi = false;  // la pila muore davvero
+    s.per(20 * MIN);
+    VERIFICA(s.u.guasto == Guasto::MUTO && s.n.in_coda() == 0);
+    s.per(10 * MIN);  // passati 30 minuti dal primo avviso
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "Termometro muto"));
+    s.invia();
+    s.per(2 * 60 * MIN);
+    VERIFICA(s.n.in_coda() == 0);  // una volta sola
+  }
+
+  CASO("notifiche: valore assurdo che va e viene → niente; fisso per 1 minuto → un avviso");
+  {
+    Sim s;
+    for (int k = 0; k < 60; k++) s.temp = (k % 2) ? 50.0f : 20.0f, s.per(10000);
+    VERIFICA(s.n.in_coda() == 0);
+    s.temp = 60.0f;
+    s.per(2 * MIN);
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "valore impossibile (60,0 °C)"));
+  }
+
+  CASO("notifiche: tempo massimo, nessun messaggio quando si sblocca");
+  {
+    Sim s;
+    s.t.imp.max_acceso_h = 1;
+    s.temp = 15.0f;
+    s.per(59 * MIN);
+    VERIFICA(s.u.rele && s.n.in_coda() == 0);
+    s.per(2 * MIN);
+    VERIFICA(!s.u.rele && s.n.in_coda() == 1 && ha(s.n.ultimo(), "accesa per 1 ora di fila"));
+    s.t.imposta_modo(Modo::AUTOMATICO);
+    s.per(5 * MIN);
+    VERIFICA(s.u.rele && s.n.in_coda() == 1);
+  }
+
+  CASO("notifiche: vacanza finita da sola, una volta");
+  {
+    Sim s;
+    s.t.imposta_fine_vacanza(1800000000LL + 600);
+    s.t.imposta_modo(Modo::VACANZA);
+    s.per(9 * MIN);
+    VERIFICA(s.n.in_coda() == 0);
+    s.per(3 * MIN);
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "Vacanza finita"));
+    s.per(10 * MIN);
+    VERIFICA(s.n.in_coda() == 1);
+  }
+
+  CASO("notifiche: pila scarica una volta, di nuovo dopo il cambio");
+  {
+    Sim s;
+    s.pila = 14;
+    s.per(MIN);
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "Pila del termometro quasi scarica (14 %)"));
+    s.per(60 * MIN);
+    s.pila = 20;
+    s.per(MIN);
+    VERIFICA(s.n.in_coda() == 1);
+    s.pila = 100;
+    s.per(MIN);
+    s.pila = 12;
+    s.per(MIN);
+    VERIFICA(s.n.in_coda() == 2);
+  }
+
+  CASO("notifiche: riepilogo alle 21, uno al giorno; niente se acceso dopo le 21");
+  {
+    Sim s;
+    s.min0 = 20 * 60;  // lunedì 20:00: livello Giorno 20,5, casa a 20,0 → caldaia accesa
+    s.per(59 * MIN);
+    VERIFICA(s.n.in_coda() == 0);
+    s.per(2 * MIN);
+    VERIFICA(s.n.in_coda() == 1);
+    const std::string &r = s.n.ultimo();
+    VERIFICA(ha(r, "📊 Oggi (dalle 20:00): caldaia accesa 0 h 59 min"));
+    VERIFICA(ha(r, "minima 20,0 °C · massima 20,0 °C · media 20,0 °C · pila 80 %."));
+    s.invia();
+    s.per(24 * 60 * MIN);  // il giorno dopo alle 21:01
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "📊 Oggi: caldaia accesa"));
+
+    Sim d;
+    d.min0 = 21 * 60 + 30;
+    d.per(60 * MIN);
+    VERIFICA(d.n.in_coda() == 0);
+    Sim o;  // senza ora: nessun riepilogo
+    o.orologio = false;
+    o.min0 = 20 * 60;
+    o.per(2 * 60 * MIN);
+    VERIFICA(o.n.in_coda() == 0);
+  }
+
+  CASO("notifiche: coda di 6, al massimo 6 invii all'ora, avvisi persi segnalati");
+  {
+    Sim s;
+    for (int k = 0; k < 10; k++) s.n.prova();
+    VERIFICA(s.n.in_coda() == Notifiche::MAX_CODA && s.n.persi() == 4);
+    VERIFICA(s.invia() == 6);
+    VERIFICA(ha(s.testi[0], "(4 avvisi persi"));
+    VERIFICA(!ha(s.testi[1], "persi"));
+    // persi MENTRE un messaggio viaggia: si dicono col messaggio dopo, non si dimenticano
+    Notifiche n;
+    n.configurate = true;
+    for (int k = 0; k < 6; k++) n.prova();
+    std::string a, b;
+    VERIFICA(n.da_inviare(0, a));
+    n.prova();  // coda piena: se ne perde uno
+    n.esito(true, 1000, 200);
+    VERIFICA(n.da_inviare(2000, b) && ha(b, "(1 avvisi persi"));
+    s.n.prova();
+    std::string m;
+    VERIFICA(!s.n.da_inviare(s.ms + 30 * MIN, m));
+    VERIFICA(s.n.da_inviare(s.ms + 61 * MIN, m));
+  }
+
+  CASO("notifiche: invio fallito → attese crescenti; nessuna risposta = fallito");
+  {
+    Notifiche n;
+    n.configurate = true;
+    n.prova();
+    std::string m;
+    VERIFICA(n.da_inviare(0, m));
+    VERIFICA(!n.da_inviare(1000, m));  // in viaggio
+    n.esito(false, 1000, 401);
+    VERIFICA(ha(n.stato_json(1000), "\"e\":401,\"r\":60,"));
+    VERIFICA(!n.da_inviare(30000, m));
+    VERIFICA(n.da_inviare(61000, m));
+    n.esito(false, 61000, -1);
+    VERIFICA(!n.da_inviare(61000 + MIN + 30000, m));  // ora l'attesa è di 2 minuti
+    VERIFICA(n.da_inviare(61000 + 2 * MIN, m));
+    // nessuna risposta per 60 s: conta come fallito (codice -2), poi si attende
+    VERIFICA(!n.da_inviare(61000 + 2 * MIN + 61000, m));
+    VERIFICA(ha(n.stato_json(61000 + 2 * MIN + 61000), "\"e\":-2,"));
+    VERIFICA(n.in_coda() == 1);
+    for (uint32_t r = 0, k = 0; k < 20; k++) {  // sempre fallito: dopo 8 tentativi si scarta
+      r += 31 * MIN;
+      if (n.da_inviare(r, m)) n.esito(false, r, 400);
+    }
+    VERIFICA(n.in_coda() == 0 && n.persi() == 1);
+  }
+
+  CASO("notifiche: spente o non configurate → nessun messaggio in coda");
+  {
+    Notifiche n;
+    n.prova();
+    VERIFICA(n.in_coda() == 0);  // senza token
+    n.configurate = true;
+    n.prova();
+    n.prova();
+    n.imposta_attive(false);
+    VERIFICA(n.in_coda() == 0);
+    n.prova();
+    std::string m;
+    VERIFICA(n.in_coda() == 0 && !n.da_inviare(0, m));
+    VERIFICA(ha(n.ultimo(), "Messaggio di prova"));  // l'ultimo evento resta visibile
+    VERIFICA(n.stato_json(0).rfind("{\"a\":0,\"k\":1,\"q\":0,\"n\":0,\"e\":0,\"r\":0,\"u\":\"👋 ", 0) == 0);
+  }
+}
+
 int main() {
   std::printf("Prove della logica del termostato\n");
   programma();
@@ -265,6 +506,7 @@ int main() {
   modalita();
   sicurezze();
   testi();
+  notifiche();
   std::printf("\n%d verifiche, %d fallite\n", totali, fallite);
   return fallite ? 1 : 0;
 }

@@ -18,6 +18,9 @@ esphome:
           if (termo::leggi_programma(id(programma).state, p)) g_logica.prog = p;
           g_logica.imposta_fine_vacanza(id(fine_vacanza).state_as_esptime().timestamp);
           g_logica.imposta_modo(modo_da_testo(id(modalita).current_option()));
+          g_notifiche.configurate = sizeof("${telegram_token}") > 1 && sizeof("${telegram_chat_id}") > 1;
+          g_notifiche.imposta_attive(id(notifiche_tg).state);
+          g_notifiche.avvio(motivo_avvio());  // parte quando ci sono Wi-Fi e ora
       - script.execute: regola
 
 esp32:
@@ -26,8 +29,19 @@ esp32:
   framework:
     type: esp-idf
 
+substitutions:
+  telegram_token: !secret telegram_token      # vuoto = notifiche disattivate
+  telegram_chat_id: !secret telegram_chat_id
+
 logger:
   level: INFO
+  logs:
+    http_request: NONE  # in caso di errore stamperebbe l'indirizzo, che contiene il token
+
+http_request:
+  id: rete_http
+  timeout: 4s           # una linea morta ferma poco e di rado (vedi attese in Notifiche)
+  verify_ssl: true      # certificato di api.telegram.org verificato
 
 wifi:
   ssid: !secret wifi_ssid
@@ -119,6 +133,9 @@ script:
           auto s = termo::stato_json(g_logica, u, in);
           if (s != id(stato).state) id(stato).publish_state(s);
 
+          // notifiche: DOPO la decisione sul relè, leggono soltanto
+          g_notifiche.passo(g_logica, u, in, prima, id(batteria).state);
+
 interval:
   - interval: 10s
     then:
@@ -133,6 +150,26 @@ interval:
           id(storico).publish_state(g_storico.testo());
           if (g_ultima.rele) id(acceso_oggi_s) += 300;
           id(acceso_oggi).publish_state(id(acceso_oggi_s));
+  - interval: 5s  # notifiche: una alla volta, solo con Wi-Fi e ora (cioè con Internet)
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return wifi::global_wifi_component->is_connected() && id(ora).now().is_valid() &&
+                     g_notifiche.da_inviare(millis(), g_tg_testo);
+          then:
+            - http_request.post:
+                url: "https://api.telegram.org/bot${telegram_token}/sendMessage"
+                json:
+                  chat_id: "${telegram_chat_id}"
+                  text: !lambda return g_tg_testo;
+                on_response:
+                  - lambda: g_notifiche.esito(response->status_code == 200, millis(), response->status_code);
+                on_error:
+                  - lambda: g_notifiche.esito(false, millis(), -1);
+      - lambda: |-
+          auto s = g_notifiche.stato_json(millis());
+          if (s != id(telegram).state) id(telegram).publish_state(s);
 
 # ------------------------------------------------------------------ uscite
 switch:
@@ -141,6 +178,15 @@ switch:
     pin: GPIO4               # IN del modulo relè (ponticello su H)
     restore_mode: ALWAYS_OFF  # all'avvio caldaia spenta
     internal: true           # comandato solo dalla logica, mai direttamente dalla pagina
+  - platform: template
+    id: notifiche_tg
+    name: Notifiche Telegram
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - lambda: g_notifiche.imposta_attive(true);
+    on_turn_off:
+      - lambda: g_notifiche.imposta_attive(false);
 
 binary_sensor:
   - platform: template
@@ -163,6 +209,7 @@ sensor:
     humidity:
       name: Umidità
     battery_level:
+      id: batteria
       name: Batteria termometro
     signal_strength:
       name: Segnale termometro
@@ -194,6 +241,10 @@ text_sensor:
   - platform: template
     id: storico
     name: Storico
+    update_interval: never
+  - platform: template
+    id: telegram
+    name: Telegram   # stato delle notifiche (JSON, vedi Notifiche::stato_json)
     update_interval: never
   - platform: wifi_info
     ip_address:
@@ -256,6 +307,10 @@ button:
     on_press:
       - lambda: g_logica.annulla_temporanea();
       - script.execute: regola
+  - platform: template
+    name: Messaggio di prova Telegram
+    on_press:
+      - lambda: g_notifiche.prova();
 
 number:
   # In Automatico: temperatura per 1 ora (non salvata)

@@ -294,18 +294,41 @@ def temporanea(c: Centralina) -> None:
     E.verifica("in Manuale la temporanea non vale", c.stato().get("f") == "manuale" and c.stato().get("r") == 20.0)
 
 
+def ultimo_avviso(c: Centralina) -> str | None:
+    """Ultimo avviso deciso dalle notifiche (text_sensor Telegram); None se il firmware non le ha."""
+    v = c.val("text_sensor/Telegram")
+    if v is None:
+        return None
+    try:
+        return json.loads(v).get("u", "")
+    except ValueError:
+        return ""
+
+
+def avviso(c: Centralina, prima: str | None, parola: str, descrizione: str, limite: float = 6) -> None:
+    """Verifica che sia stato deciso un nuovo avviso con `parola` (inviato davvero solo se Telegram è configurato)."""
+    if prima is None:
+        return
+    ok, _ = c.attendi(lambda: (ultimo_avviso(c) or "") != prima and parola in (ultimo_avviso(c) or ""), limite)
+    E.verifica(f"notifica: {descrizione}", ok, ultimo_avviso(c) or "")
+
+
 def muto(c: Centralina) -> None:
     """Termometro che smette di trasmettere e poi riprende."""
     prepara(c, vel=60, temp=18)
     E.verifica("Manuale 20 °C a 18 °C: caldaia accesa", caldaia(c, True)[0])
+    prima = ultimo_avviso(c)
     c.interruttore("Prova termometro muto", True)
     ok, s = c.attendi(lambda: c.stato().get("g") == "muto", 20)
     E.verifica("dopo 5 minuti senza dati (5 s) avviso «muto»", ok and 3.5 <= s <= 9, f"dopo {s:.1f} s")
     E.verifica("…e caldaia spenta", caldaia(c, False, 2)[0])
+    avviso(c, prima, "Termometro muto", "«termometro muto»")
     contatto(c)
+    prima = ultimo_avviso(c)
     c.interruttore("Prova termometro muto", False)
     ok, s = c.attendi(lambda: c.stato().get("g") == "" and c.stato().get("c") == 1, 5)
     E.verifica("tornati i dati riparte da sola", ok, f"dopo {s:.1f} s")
+    avviso(c, prima, "di nuovo regolare", "«termometro di nuovo regolare» dopo un minuto")
 
 
 def fuori_scala(c: Centralina) -> None:
@@ -313,12 +336,15 @@ def fuori_scala(c: Centralina) -> None:
     prepara(c, vel=60, temp=18)
     E.verifica("caldaia accesa a 18 °C", caldaia(c, True)[0])
     for v, testo in ((50, "50 °C"), (-10, "−10 °C"), (45.5, "45,5 °C"), (None, "nessun valore (NaN)")):
+        prima = ultimo_avviso(c)
         if v is None:
             c.premi("Prova temperatura assente")
         else:
             c.imposta("Prova temperatura", v)
         ok, _ = c.attendi(lambda: c.stato().get("g") == "scala" and c.stato().get("c") == 0, 4)
         E.verifica(f"{testo} → avviso «fuori scala» e caldaia spenta", ok)
+        if v == 50:  # i successivi entro 30 minuti (30 s qui) sono taciuti apposta
+            avviso(c, prima, "valore impossibile (50,0 °C)", "«valore impossibile» dopo un minuto")
         c.imposta("Prova temperatura", 18)
         E.verifica("…tornato 18 °C riparte", c.attendi(lambda: c.stato().get("g") == "" and c.stato().get("c") == 1, 4)[0])
     c.imposta("Prova temperatura", -4.9)
@@ -331,8 +357,10 @@ def tempo_massimo(c: Centralina) -> None:
     prepara(c, vel=120, temp=15)
     c.imposta("Tempo massimo acceso", 1)
     E.verifica("caldaia accesa a 15 °C", caldaia(c, True)[0])
+    prima = ultimo_avviso(c)
     ok, s = c.attendi(lambda: c.stato().get("g") == "maxon", 60)
     E.verifica("dopo 1 ora accesa (30 s a velocità 120) blocco «tempo massimo»", ok and 24 <= s <= 40, f"dopo {s:.0f} s")
+    avviso(c, prima, "accesa per 1 ora di fila", "«tempo massimo»")
     E.verifica("…caldaia spenta", caldaia(c, False, 2)[0])
     contatto(c)
     time.sleep(8)
@@ -350,7 +378,9 @@ def vacanza(c: Centralina) -> None:
     c.modalita("Vacanza")
     ok, _ = c.attendi(lambda: c.stato().get("m") == "vacanza" and c.stato().get("r") == 12.0 and c.stato().get("c") == 1, 4)
     E.verifica("in vacanza tiene 12 °C (caldaia accesa a 11 °C)", ok)
+    prima = ultimo_avviso(c)
     ok, s = c.attendi(lambda: c.stato().get("m") == "auto", 12)
+    avviso(c, prima, "Vacanza finita", "«vacanza finita»")
     E.verifica("alle 10:03 torna in Automatico", ok and c.val("select/Modalità") == "Automatico", f"alle {c.orologio()[11:16]}")
     E.verifica("…con il programma (Ridotta 18 °C)", c.attendi(lambda: c.stato().get("f") == "prog" and c.stato().get("r") == 18.0, 3)[0])
     c.testo("Prova ora", "2026-12-07 10:00")
@@ -411,6 +441,10 @@ def riavvio(c: Centralina) -> None:
     c.attendi(lambda: c.uptime is not None and "select/Modalità" in c.stati and "number/Giorno" in c.stati, 12)
     E.verifica("ripartito da zero", c.uptime is not None and c.uptime < max(uptime, 120), f"acceso da {c.uptime} s")
     E.verifica("modalità conservata (Manuale)", c.val("select/Modalità") == "Manuale")
+    if ultimo_avviso(c) is not None:
+        c.attendi(lambda: "Centralina avviata" in (ultimo_avviso(c) or ""), 5)
+        E.verifica("notifica: «centralina avviata (riavvio comandato …)»",
+                   "Centralina avviata (riavvio comandato" in (ultimo_avviso(c) or ""), ultimo_avviso(c) or "")
     E.verifica("impostazione cambiata appena prima conservata (Giorno 21 °C)", abs(c.numero("Giorno") - 21) < 1e-3,
                f"Giorno {c.numero('Giorno')}")
     oggi = time.strftime("%Y-%m-%d")

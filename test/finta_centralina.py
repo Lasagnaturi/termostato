@@ -61,6 +61,9 @@ PROVA_NUMERI = {  # come firmware/banco.yaml
 }
 
 
+PILA = 86  # batteria del termometro finto (%)
+
+
 def decimali(passo: float) -> int:
     return 0 if passo >= 1 else 1 if passo >= 0.1 else 2
 
@@ -71,7 +74,8 @@ class Ponte:
     def __init__(self) -> None:
         if not PONTE.exists():
             raise SystemExit(f"Manca {PONTE.name}: avviare con .\\strumenti.ps1 finta (lo compila)")
-        self.p = subprocess.Popen([str(PONTE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.p = subprocess.Popen([str(PONTE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+                                  encoding="utf-8")  # i testi delle notifiche hanno accenti ed emoji
 
     def __call__(self, riga: str) -> str:
         self.p.stdin.write(riga + "\n")
@@ -107,6 +111,8 @@ class Centralina:
         self.offline_fino = 0.0
         self.riavvio_a = 0.0
         self.ponte: Ponte | None = None
+        self.tg_attive = True             # switch Notifiche Telegram (salvato)
+        self.tg_motivo = "è tornata la corrente"
         self._avvio()
         self._storico_finto()
         self.stati = self._tutti_gli_stati()
@@ -123,6 +129,11 @@ class Centralina:
         self.ponte(f"prog {self.programma}")
         self.ponte(f"fine {self._epoch_locale(self.fine_vacanza)}")
         self.ponte(f"modo {MODI.index(self.modo)}")
+        # notifiche: finte ma «configurate»; i messaggi si stampano invece di andare a Telegram
+        self.ponte("tg_conf 1")
+        self.ponte(f"tg_attive {int(self.tg_attive)}")
+        self.ponte(f"tg_avvio {self.tg_motivo}")
+        self.tg_motivo = "riavvio comandato o aggiornamento"
         self.rele = False                 # restore_mode: ALWAYS_OFF
         self.lettura, self.letta, self.lettura_ms = False, float("nan"), 0
         self.temp_pubblicata: float | None = None
@@ -176,7 +187,7 @@ class Centralina:
             giorno, minuto = d.weekday(), d.hour * 60 + d.minute
         t = "nan" if self.letta != self.letta else f"{self.letta:.6f}"
         r = self.ponte(f"passo {self.ora_ms()} {int(valida)} {giorno} {minuto} {epoch if valida else 0} "
-                       f"{int(self.lettura)} {t} {self.lettura_ms}")
+                       f"{int(self.lettura)} {t} {self.lettura_ms} {PILA}")
         txt, tmp = r.rsplit(" ", 1)
         j = json.loads(txt)
         self.rele = bool(j["c"])
@@ -243,7 +254,7 @@ class Centralina:
 
         sensore("Temperatura", self.temp_pubblicata, 1, "°C")
         sensore("Umidità", round(self.umid), 0, "%")
-        sensore("Batteria termometro", 86, 0, "%")
+        sensore("Batteria termometro", PILA, 0, "%")
         sensore("Segnale termometro", -74, 0, "dBm")
         sensore("Segnale Wi-Fi", -63, 0, "dBm")
         sensore("In funzione da", int(time.monotonic() - self.boot), 0, "s")
@@ -262,6 +273,9 @@ class Centralina:
             numero(nome, self.num[nome], v[2], v[4])
         numero("Temporanea", self.ultimo.get("r") if self.tmp_attiva else None, 0.5)
         s["button/Riprendi programma"] = {}
+        binario("switch", "Notifiche Telegram", self.tg_attive)
+        s["button/Messaggio di prova Telegram"] = {}
+        testo("text_sensor", "Telegram", self.ponte(f"tg_stato {self.millis()}"))
         if self.banco:
             p = self.prova
             valida, epoch = self.ora_logica()
@@ -322,6 +336,11 @@ class Centralina:
                 elif not p.temp_finta and self.conta % 3 == 0:  # il termometro vero trasmette spesso
                     self.lettura_termometro(round(self.casa + (random.random() - 0.5) * 0.04, 2))
                 self.regola()
+                if self.conta % 5 == 0 and not self.offline():  # come l'interval di 5 s del firmware
+                    m = self.ponte(f"tg_invia {self.millis()}")
+                    if m != "-":
+                        print("[Telegram] " + m.replace("\\n", "\n    "), flush=True)
+                        self.ponte(f"tg_esito 1 {self.millis()} 200")
                 if time.monotonic() - ultimo_storico >= PASSO_STORICO:
                     ultimo_storico = time.monotonic()
                     self.punto_storico()
@@ -383,6 +402,13 @@ class Centralina:
                 self.ponte(f"fine {e}")
             elif dominio == "button" and nome == "Riprendi programma" and azione == "press":
                 self.ponte("annulla")
+            elif dominio == "button" and nome == "Messaggio di prova Telegram" and azione == "press":
+                self.ponte("tg_prova")
+            elif dominio == "switch" and nome == "Notifiche Telegram":
+                if azione not in ("turn_on", "turn_off", "toggle"):
+                    return 404
+                self.tg_attive = (not self.tg_attive) if azione == "toggle" else azione == "turn_on"
+                self.ponte(f"tg_attive {int(self.tg_attive)}")
             elif self.banco and dominio == "text" and nome == "Prova ora" and azione == "set":
                 v = arg.get("value", "")
                 p.ora_testo = v

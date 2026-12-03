@@ -13,7 +13,7 @@ programmazione settimanale e controllo dallo smartphone, spesa sotto ~10–15 �
 - **Interfaccia**: `web_server` di ESPHome (v3) sul Wi-Fi di casa (`http://termostato.local`);
   pagina personalizzata solo se quella integrata non basta.
 - **Telegram** (opzionale): notifiche via `http_request` — eventi e riepilogo giornaliero, non a raffica.
-  Token e chat id solo in `secrets.yaml` (mai nel repository).
+  Token e chat id solo in `secrets.yaml` (mai nel repository). Fatto il 3/12/2026, vedi «Notifiche Telegram».
 
 ## Materiale ordinato (AliExpress, 30/11/2026, ~15 €)
 
@@ -39,6 +39,8 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 - Ponticello del relè su **H** (comando alto).
 - Contatti: **COM** e **NO** ai due fili della caldaia; **NC** libero.
 - Evitare GPIO2, 8, 9 (strapping del C3).
+- Verificato il 3/12/2026: ingresso TA a contatto pulito (unendo i due fili a mano la caldaia parte,
+  nessuna tensione); caldaia alimentata a parte. Il vecchio termostato si toglie (niente parallelo).
 - Prima di collegare: verificare che i due fili liberi della caldaia siano i TA e che siano a bassa
   tensione (tester); 230 V → collegamento da tecnico.
 
@@ -80,11 +82,14 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 
 - `firmware/termostato.yaml` (ESPHome 2026.11, ESP-IDF, `esp32-c3-devkitm-1`) + `firmware/termostato_logica.h`:
   tutta la logica (programma, temporanea, vacanza, isteresi, sicurezze, stato, storico) è nel `.h`,
-  senza dipendenze da ESPHome, provata da `test/test_logica.cpp` (77 verifiche). Lo YAML collega solo
+  senza dipendenze da ESPHome, provata da `test/test_logica.cpp` (133 verifiche). Lo YAML collega solo
   sensori, relè ed entità. Ogni modifica alla logica passa prima dalle prove.
-- Oggetti della logica (`g_logica`, `g_storico`, `g_ultima`, `modo_da_testo`) in `firmware/termostato_globali.h`,
+- Oggetti della logica (`g_logica`, `g_storico`, `g_ultima`, `g_notifiche`, `modo_da_testo`) in `firmware/termostato_globali.h`,
   non in `globals:`: ESPHome dichiara i globals prima di includere i nostri file.
-- Compilato il 3/12/2026: RAM 43,7 %, flash 72,5 % della partizione (1,8 MB), nessun avviso sul nostro codice.
+- Compilato il 3/12/2026: RAM 44,1 %, flash 79,4 % della partizione (1,8 MB; HTTPS per Telegram ≈ +115 KB),
+  nessun avviso sul nostro codice.
+- `safe_mode` c'è già: ESPHome lo aggiunge con `ota:` (10 avvii falliti di fila → solo Wi-Fi + OTA per 5 min).
+  Da verificare sul banco (pulsante «Prova safe mode») che in safe mode GPIO4 libero lasci il relè aperto.
 - Regolazione ogni 10 s e a ogni dato del termometro; storico ogni 300 s.
 - Relè `internal: true` (mai comandabile dalla pagina), `restore_mode: ALWAYS_OFF`.
 - Tempo massimo: spegne e **blocca** finché si sceglie di nuovo una modalità (qualsiasi, anche la stessa).
@@ -96,7 +101,8 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   text **Programma**; datetime **Fine vacanza**; number **Temporanea** (non salvato), **Giorno**,
   **Ridotta**, **Notte**, **Manuale**, **Temperatura vacanza**, **Differenziale**, **Tempo massimo acceso**,
   **Termometro muto dopo**, **Temperatura senza ora**; button **Riprendi programma**;
-  text_sensor **Stato** e **Storico**; sensori Temperatura, Umidità, Batteria termometro,
+  switch **Notifiche Telegram**; button **Messaggio di prova Telegram** (non «Prova …»: la pagina tratta
+  ogni entità «Prova …» come firmware di banco); text_sensor **Stato**, **Storico** e **Telegram**; sensori Temperatura, Umidità, Batteria termometro,
   Segnale termometro, Segnale Wi-Fi, In funzione da, Memoria libera, Caldaia accesa oggi (s);
   binary_sensor Caldaia accesa; Indirizzo IP, Rete Wi-Fi, Versione.
 - **Stato** (JSON): `{"m":"auto|manuale|spento|vacanza","f":"prog|temp|manuale|vacanza|riserva|","l":"G|R|N|",
@@ -105,6 +111,30 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   Attenzione: in ESPHome `on_value` (quindi regolazione e Stato) parte PRIMA che la pagina riceva il nuovo
   valore del sensore; per sapere su quale temperatura ha deciso la logica usare `t`.
   I testi degli avvisi (codice `g`) li scrive la pagina (`faultText` in `termostato.js`).
+
+## Notifiche Telegram (3/12/2026)
+
+- Logica in `termo::Notifiche` (`termostato_logica.h`, provata in `test_logica.cpp` e `stress_logica.cpp`):
+  decide cosa e quando; lo YAML fa solo l'invio. Chiamata DOPO la decisione sul relè, legge soltanto.
+- Avvisi: termometro muto (non nei primi «Termometro muto dopo» minuti dall'avvio), valore impossibile
+  (se dura 1 min), tempo massimo, ritorno alla normalità (1 min; solo se il guasto era stato avvisato),
+  vacanza finita da sola, pila ≤ 15 % (di nuovo dopo ≥ 30 %), avvio con il motivo (`esp_reset_reason`),
+  riepilogo alle 21:00 (solo con l'ora; ore di caldaia, minima/massima/media, pila). Ora dell'evento davanti.
+- Contro le raffiche: stesso avviso al massimo ogni 30 min (rimandato, non perso: se il guasto torna entro
+  30 min e resta, l'avviso parte allo scadere; regola controllata anche dalla prova di resistenza), max 6 invii/ora, coda di 6 (si perde il più
+  vecchio e il messaggio dopo dice quanti), invio fallito → nuovi tentativi dopo 1, 2, 5, 15, 30 min,
+  scartato dopo 8; nessuna risposta in 60 s = fallito.
+- Due orologi: avvisi sul tempo della logica (`ora_ms()`, accelerato sul banco), invii sul `millis()` vero.
+- Invio: `interval` 5 s, solo con Wi-Fi collegato e ora SNTP valida (cioè con Internet), un messaggio alla
+  volta, `http_request.post` JSON a `api.telegram.org` (HTTPS non bloccante su ESP-IDF, `verify_ssl: true`,
+  timeout 4 s). Log di `http_request` a `NONE`: in caso di errore stamperebbe l'URL con il token.
+- `telegram_token` / `telegram_chat_id` in `secrets.yaml` via `substitutions`; vuoti = non configurate.
+- **Telegram** (JSON): `{"a":attive,"k":configurate,"q":in coda,"n":inviati,"e":ultimo errore (0, HTTP,
+  -1 rete, -2 nessuna risposta),"r":secondi al prossimo tentativo,"u":"ultimo avviso deciso"}`.
+  La pagina lo mostra in Impostazioni; `banco.py` lo usa per verificare gli avvisi (anche senza token).
+- Finta centralina: notifiche «configurate» finte, i messaggi si stampano nel terminale.
+- Da verificare sul vero: quanto si ferma il loop durante un invio fallito (linea morta), memoria libera
+  durante l'handshake TLS, primo messaggio vero.
 - **Storico**: `300;<epoch ultimo punto o 0>;` + 4 caratteri base64url per punto (vedi `Storico` nel `.h`).
 
 ## Collegamento pagina ↔ ESPHome (3/12/2026)
@@ -142,7 +172,7 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 
 - `firmware/banco.yaml` = `termostato.yaml` (package, stessa logica) + entità «Prova …»: temperatura finta
   con rampa e rumore, termometro muto, ora spostata / mancante, tempo della logica accelerato (Prova velocità),
-  Wi-Fi spento 2 min, riavvio, «Prova fine», contatto del relè letto su GPIO5 (COM a GND, NO a GPIO5).
+  Wi-Fi spento 2 min, riavvio, safe mode, «Prova fine», contatto del relè letto su GPIO5 (COM a GND, NO a GPIO5).
   Regolazione ogni 1 s. Nome `termostato-banco`. La pagina mostra «FIRMWARE DI PROVA». MAI alla caldaia.
 - Punti di iniezione in `termostato_globali.h` (`g_prova`, `ora_ms()`, `ora_logica()`, `termometro_accetta()`):
   presenti anche nel firmware normale ma inerti (nessuna entità li cambia): `ora_ms()` = `millis()`.
@@ -152,8 +182,10 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   avviso, in Spento o senza richiesta. Rimette le impostazioni iniziali. Sul vero chiede conferma che il relè
   sia scollegato. Durata ~4 min con la finta (Wi-Fi 20 s), ~6 min sul banco (Wi-Fi 2 min).
 - Provato il 3/12/2026 sulla finta centralina: 71 verifiche passate; inserendo uno alla volta tre errori
-  nella logica (muto, tempo massimo, differenziale) gli scenari falliscono. Firmware di banco compilato
-  (RAM 44 %, flash 75 %).
+  nella logica (muto, tempo massimo, differenziale) gli scenari falliscono. Con le notifiche: 77 verifiche
+  (avvisi muto, ritorno, valore impossibile, tempo massimo, vacanza, avvio). Firmware di banco compilato
+  (RAM 44,6 %, flash 81,5 %). Sul banco vero con Telegram configurato gli scenari mandano messaggi veri
+  (max 6 all'ora, gli altri aspettano): spegnere «Notifiche Telegram» se non si vogliono.
 - Da vedere sul vero: l'impostazione cambiata un attimo prima del riavvio resta? (ESPHome salva in flash
   ogni minuto; il riavvio da pulsante dovrebbe salvare prima). Togliendo la corrente invece può perdersi.
 

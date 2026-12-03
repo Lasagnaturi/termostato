@@ -400,9 +400,33 @@ function viewImpostazioni() {
     row('Acceso oggi', dg.onToday == null ? '--' : fUptime(dg.onToday)) +
     row('Memoria libera', dg.heap == null ? '--' : Math.round(dg.heap / 1024) + ' KB') +
     row('In funzione da', dg.uptime == null ? '--' : fUptime(dg.uptime)) +
-    row('Versione', esc(dg.version || '--')) + '</div>';
+    row('Versione', esc(dg.version || '--')) + '</div>' + tgCard();
   if (backend && backend.extraCard) h += backend.extraCard();
   return h;
+}
+
+/* Notifiche Telegram: solo se la centralina le ha (S.tg = JSON del text_sensor «Telegram») */
+function tgCard() {
+  var g = S.tg;
+  if (!g) return '';
+  var on = !!S.tgOn, stato, cls = '';
+  if (!g.k) { stato = 'non configurate'; cls = 't-ko'; }
+  else if (!on) stato = 'spente';
+  else if (g.e) {
+    stato = (g.e === -1 ? 'rete non raggiungibile' : g.e === -2 ? 'nessuna risposta' : 'errore ' + g.e) +
+      (g.r ? ' · riprova tra ' + Math.max(1, Math.round(g.r / 60)) + ' min' : '');
+    cls = 't-ko';
+  }
+  else if (g.q) stato = g.q === 1 ? '1 messaggio in attesa' : g.q + ' messaggi in attesa';
+  else { stato = 'a posto · ' + g.n + (g.n === 1 ? ' inviato' : ' inviati'); cls = 't-ok'; }
+  return '<div class="t-card"><h2>Notifiche Telegram</h2>' +
+    '<div class="t-row"><span>Avvisi e riepilogo delle 21</span><div class="t-seg" role="group" aria-label="Notifiche">' +
+    '<button type="button" data-act="tg" data-v="1" aria-pressed="' + on + '">Attive</button>' +
+    '<button type="button" data-act="tg" data-v="0" aria-pressed="' + !on + '">Spente</button></div></div>' +
+    '<div class="t-row"><span>Stato</span><span class="v ' + cls + '">' + stato + '</span></div>' +
+    '<div class="t-row"><span>Ultimo avviso</span><span class="v">' + (g.u ? esc(g.u) : '--') + '</span></div>' +
+    (g.k ? '' : '<p class="t-note">Servono il token del bot e il numero della chat in <code>secrets.yaml</code>, poi ricaricare il firmware.</p>') +
+    '<button type="button" class="t-btn" data-act="tgtest" style="width:100%;margin-top:12px"' + (g.k && on ? '' : ' disabled') + '>Manda un messaggio di prova</button></div>';
 }
 
 /* ---------- Grafico ----------
@@ -583,6 +607,8 @@ function onClick(ev) {
   else if (act === 'startvac') { send('vacation', { until: ui.vacUntil, temp: ui.vacTemp }); toast('Vacanza attivata'); }
   else if (act === 'endvac') { send('endVacation'); ui.vacUntil = null; toast('Bentornato: programma automatico'); }
   else if (act === 'range') { ui.range = +v; render(true); }
+  else if (act === 'tg') { S.tgOn = v === '1'; render(true); send('tg', v === '1'); }
+  else if (act === 'tgtest') { send('tgTest'); toast('Messaggio di prova in partenza'); }
   else if (backend && backend.onAction) backend.onAction(act, v);
 }
 function clampT(t) { return Math.min(30, Math.max(5, Math.round(t * 2) / 2)); }
@@ -631,7 +657,7 @@ function esphome() {
     temp: null, hum: null, batt: null, lastSeen: null, bleRssi: null, heating: false, mode: 'auto',
     manualSet: 20, override: null, levels: { G: 20.5, R: 18, N: 17 }, program: '', vacanza: { until: 0, temp: 12 },
     settings: { ist: 0.3, maxOn: 4, timeout: 5, riserva: 17 }, timeOk: false, now: Date.now(), fault: null,
-    diag: {}, connected: false, history: null
+    diag: {}, connected: false, history: null, tg: null, tgOn: false
   };
   var MODE_IN = { Automatico: 'auto', Manuale: 'manuale', Spento: 'spento', Vacanza: 'vacanza' };
   var MODE_OUT = { auto: 'Automatico', manuale: 'Manuale', spento: 'Spento', vacanza: 'Vacanza' };
@@ -693,7 +719,9 @@ function esphome() {
       else if (name === 'Indirizzo IP') st.diag.ip = v;
       else if (name === 'Rete Wi-Fi') st.diag.net = v ? 'casa' : 'riserva';
       else if (name === 'Versione') st.diag.version = v;
+      else if (name === 'Telegram') { try { st.tg = JSON.parse(v); } catch (x) { st.tg = null; } }
     }
+    else if (dom === 'switch' && name === 'Notifiche Telegram') st.tgOn = !!v;
     else if (dom === 'select' && name === 'Modalità') st.mode = MODE_IN[v] || st.mode;
     else if (dom === 'text' && name === 'Programma') st.program = v;
     else if (dom === 'datetime' && name === 'Fine vacanza') st.vacanza.until = localTs(v);
@@ -748,6 +776,8 @@ function esphome() {
           .then(function (ok) { return ok && post('datetime', 'Fine vacanza', 'set', { value: localTxt(a.until) }); })
           .then(function (ok) { return ok && setMode('vacanza'); });
       else if (cmd === 'endVacation') setMode('auto');
+      else if (cmd === 'tg') post('switch', 'Notifiche Telegram', a ? 'turn_on' : 'turn_off');
+      else if (cmd === 'tgTest') post('button', 'Messaggio di prova Telegram', 'press');
     }
   };
 }

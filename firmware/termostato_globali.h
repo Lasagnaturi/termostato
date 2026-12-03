@@ -2,11 +2,30 @@
 // ESPHome dichiara i globals prima di includere i nostri file (i tipi termo:: non sarebbero noti).
 #pragma once
 
+#include <esp_system.h>
+
 #include "termostato_logica.h"
 
 inline termo::Termostato g_logica;   // regolazione e sicurezze
 inline termo::Storico g_storico;     // 24 h per il grafico
 inline termo::Uscita g_ultima;       // ultimo risultato della regolazione
+inline termo::Notifiche g_notifiche; // Telegram: cosa e quando (l'invio è nello YAML)
+inline std::string g_tg_testo;       // messaggio in viaggio
+
+// Perché la centralina si è (ri)avviata, per la notifica di avvio.
+inline const char *motivo_avvio() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "è tornata la corrente";
+    case ESP_RST_SW: return "riavvio comandato o aggiornamento";
+    case ESP_RST_PANIC: return "errore del programma";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "blocco, riavvio automatico";
+    case ESP_RST_BROWNOUT: return "calo di tensione";
+    case ESP_RST_EXT: return "pulsante di reset";
+    default: return "motivo sconosciuto";
+  }
+}
 
 inline termo::Modo modo_da_testo(const std::string &s) {
   if (s == "Manuale") return termo::Modo::MANUALE;

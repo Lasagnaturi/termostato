@@ -148,6 +148,8 @@ button:
       - wifi.enable:
   - platform: restart
     name: Prova riavvio
+  - platform: safe_mode  # riavvia in safe mode (solo Wi-Fi + OTA): col tester il relè deve restare aperto
+    name: Prova safe mode
   - platform: template
     name: Prova fine  # tutto come nel firmware normale (il tempo non torna indietro)
     on_press:

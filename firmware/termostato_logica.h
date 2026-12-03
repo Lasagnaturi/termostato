@@ -334,4 +334,286 @@ class Storico {
   int64_t epoch_ = 0;
 };
 
+// ---------------------------------------------------------------- notifiche (Telegram)
+// Decide QUANDO e COSA scrivere; l'invio (HTTPS) lo fa il firmware. Non tocca mai la regolazione:
+// si chiama dopo `Termostato::passo()` e ne legge solo il risultato.
+// Due orologi: `passo()` usa in.ora_ms (quello della logica, accelerato sul banco di prova);
+// coda e invii usano il tempo reale (`reale_ms`), così anche sul banco i limiti restano veri.
+//
+//   - avvisi: termometro muto, valore assurdo, tempo massimo (e il ritorno alla normalità),
+//     vacanza finita, pila scarica, riavvio; riepilogo alle 21 (solo con l'ora);
+//   - niente raffiche: valore assurdo e ritorno alla normalità devono durare 1 minuto, stesso
+//     avviso al massimo ogni 30 minuti (rimandato, non perso: se il guasto dura, arriva),
+//     al massimo 6 invii all'ora, coda di 6 messaggi;
+//   - appena acceso il termometro non ha ancora trasmesso: «muto» solo dopo il tempo impostato;
+//   - invio fallito: si riprova dopo 1, 2, 5, 15, 30 minuti (una linea morta ferma poco e di rado).
+class Notifiche {
+ public:
+  static constexpr int MAX_CODA = 6;
+  static constexpr int MAX_ORA = 6;
+  static constexpr uint32_t ORA_MS = 3600000UL;
+  static constexpr uint32_t RIPETI_MS = 30UL * 60000UL;
+  static constexpr uint32_t CONFERMA_MS = 60000UL;
+  static constexpr uint32_t RISPOSTA_MAX_MS = 60000UL;  // risposta mai arrivata → invio fallito
+  static constexpr int ORA_RIEPILOGO = 21 * 60;
+  static constexpr float PILA_BASSA = 15.0f, PILA_OK = 30.0f;
+  static constexpr int TENTATIVI_MAX = 8;               // poi il messaggio si scarta
+
+  bool configurate = false;  // token e chat presenti (altrimenti nessun invio)
+
+  bool attive() const { return attive_; }
+  void imposta_attive(bool a) {
+    attive_ = a;
+    if (!a) n_ = 0, in_volo_ = false, persi_ = persi_detti_ = 0, tentativi_ = 0;
+  }
+
+  void avvio(const char *motivo) { metti(std::string("🔄 Centralina avviata (") + motivo + ")."); }
+  void prova() { metti("👋 Messaggio di prova dal termostato: le notifiche funzionano."); }
+
+  // Dopo ogni passo della regolazione. `prima` = modalità prima del passo; pila in % (NAN = ignota).
+  void passo(const Termostato &t, const Uscita &u, const Ingressi &in, Modo prima, float pila) {
+    const uint32_t ora = in.ora_ms;
+    if (!iniziato_) iniziato_ = true, t0_ = ora, ultimo_ms_ = ora;
+    minuto_ = in.orologio ? in.minuto : -1;
+
+    // 1. guasti: confermati, senza ripetizioni
+    Guasto g = u.guasto;
+    if (g == Guasto::MUTO && !in.lettura &&
+        static_cast<uint32_t>(ora - t0_) < static_cast<uint32_t>(t.imp.muto_min * 60000.0f))
+      g = Guasto::NESSUNO;  // appena acceso: non ha ancora trasmesso, non è (ancora) un guasto
+    if (g != notato_) {
+      if (g != cand_) cand_ = g, cand_da_ = ora;
+      uint32_t serve = (g == Guasto::FUORI_SCALA || g == Guasto::NESSUNO) ? CONFERMA_MS : 0;
+      if (static_cast<uint32_t>(ora - cand_da_) >= serve) cambia_guasto(g, in);
+    } else {
+      cand_ = g;
+    }
+    // stesso avviso entro 30 minuti: si RIMANDA (se il guasto dura, l'avviso parte comunque)
+    if (notato_ != Guasto::NESSUNO && !avvisato_) {
+      int k = static_cast<int>(notato_);
+      if (!gia_[k] || static_cast<uint32_t>(ora - quando_[k]) >= RIPETI_MS) avvisa(notato_, t, in, ora);
+    }
+
+    // 2. vacanza finita da sola (se la chiude la pagina, `prima` è già Automatico)
+    if (prima == Modo::VACANZA && t.modo() == Modo::AUTOMATICO)
+      metti("🏠 Vacanza finita: torna il programma automatico.");
+
+    // 3. pila del termometro (di nuovo dopo il cambio)
+    if (!std::isnan(pila)) {
+      if (!pila_avvisata_ && pila <= PILA_BASSA) {
+        pila_avvisata_ = true;
+        metti("🪫 Pila del termometro quasi scarica (" + intero(pila) + " %): da cambiare presto.");
+      } else if (pila_avvisata_ && pila >= PILA_OK) {
+        pila_avvisata_ = false;
+      }
+    }
+
+    // 4. conti del giorno e riepilogo serale
+    uint32_t dt = ora - ultimo_ms_;
+    ultimo_ms_ = ora;
+    if (dt > 15UL * 60000UL) dt = 0;  // buco (non dovrebbe succedere): non si conta
+    if (in.orologio && in.giorno != giorno_) {  // primo orario valido o mezzanotte
+      giorno_ = in.giorno;
+      dalle_ = in.minuto;
+      riep_fatto_ = false;
+      t_min_ = NAN, t_max_ = NAN, somma_ = 0, peso_ = 0, acceso_ms_ = 0;
+      dt = 0;
+    }
+    bool dato = in.lettura && u.guasto != Guasto::MUTO && u.guasto != Guasto::FUORI_SCALA;
+    if (dato) {
+      if (std::isnan(t_min_) || in.temperatura < t_min_) t_min_ = in.temperatura;
+      if (std::isnan(t_max_) || in.temperatura > t_max_) t_max_ = in.temperatura;
+      somma_ += static_cast<double>(in.temperatura) * dt;
+      peso_ += dt;
+    }
+    if (u.rele) acceso_ms_ += dt;
+    if (in.orologio && giorno_ >= 0 && !riep_fatto_ && in.minuto >= ORA_RIEPILOGO) {
+      riep_fatto_ = true;
+      if (dalle_ < ORA_RIEPILOGO) metti(riepilogo(pila));  // acceso dopo le 21: niente riepilogo
+    }
+  }
+
+  // Il firmware chiede il prossimo messaggio da mandare ADESSO (false = niente, o non ancora).
+  bool da_inviare(uint32_t reale_ms, std::string &out) {
+    if (!attive_ || !configurate || n_ == 0) return false;
+    if (in_volo_) {
+      if (static_cast<uint32_t>(reale_ms - volo_da_) < RISPOSTA_MAX_MS) return false;
+      esito(false, reale_ms, -2);
+      if (n_ == 0) return false;
+    }
+    if (tentativi_ > 0 && static_cast<uint32_t>(reale_ms - riprova_da_) < attesa_ms()) return false;
+    if (invii_ultima_ora(reale_ms) >= MAX_ORA) return false;
+    out = coda_[0];
+    persi_detti_ = persi_;
+    if (persi_) out += "\n(" + std::to_string(persi_) + " avvisi persi: troppi messaggi o rete assente)";
+    in_volo_ = true;
+    volo_da_ = reale_ms;
+    return true;
+  }
+
+  // Risposta di Telegram al messaggio dato da `da_inviare` (codice HTTP; < 0 = nessuna risposta).
+  void esito(bool ok, uint32_t reale_ms, int codice) {
+    if (!in_volo_) return;
+    in_volo_ = false;
+    codice_ = ok ? 0 : codice;
+    if (ok) {
+      togli_primo();
+      persi_ -= persi_detti_;  // quelli persi durante l'invio si diranno col prossimo
+      tentativi_ = 0;
+      inv_[inv_i_] = reale_ms, inv_ok_[inv_i_] = true;
+      inv_i_ = (inv_i_ + 1) % MAX_ORA;
+      inviati_++;
+      return;
+    }
+    tentativi_++;
+    riprova_da_ = reale_ms;
+    if (tentativi_ >= TENTATIVI_MAX) {  // es. chat sbagliata: si scarta, l'attesa resta lunga
+      togli_primo();
+      persi_++;
+      tentativi_ = 5;
+    }
+  }
+
+  int in_coda() const { return n_; }
+  int inviati() const { return inviati_; }
+  int persi() const { return persi_; }
+  const std::string &ultimo() const { return ultimo_; }
+  int invii_ultima_ora(uint32_t reale_ms) const {
+    int k = 0;
+    for (int i = 0; i < MAX_ORA; i++)
+      if (inv_ok_[i] && static_cast<uint32_t>(reale_ms - inv_[i]) < ORA_MS) k++;
+    return k;
+  }
+
+  // Per la pagina: {"a":attive,"k":configurate,"q":in coda,"n":inviati,"e":ultimo errore HTTP
+  // (0 = nessuno, -1 rete, -2 nessuna risposta),"r":secondi al prossimo tentativo,"u":"ultimo avviso"}
+  std::string stato_json(uint32_t reale_ms) const {
+    uint32_t r = 0;
+    if (tentativi_ > 0 && n_ > 0) {
+      uint32_t passato = reale_ms - riprova_da_;
+      if (passato < attesa_ms()) r = (attesa_ms() - passato) / 1000;
+    }
+    char b[96];
+    std::snprintf(b, sizeof b, "{\"a\":%d,\"k\":%d,\"q\":%d,\"n\":%d,\"e\":%d,\"r\":%u,\"u\":\"", attive_ ? 1 : 0,
+                  configurate ? 1 : 0, n_, inviati_, codice_, static_cast<unsigned>(r));
+    std::string s = b;
+    size_t lim = ultimo_.size();
+    if (lim > 120) {  // tronca senza spezzare un carattere UTF-8
+      lim = 120;
+      while (lim > 0 && (static_cast<unsigned char>(ultimo_[lim]) & 0xC0) == 0x80) lim--;
+    }
+    for (size_t i = 0; i < lim; i++) {
+      char c = ultimo_[i];
+      if (c == '"' || c == '\\') s += '\\', s += c;
+      else if (c == '\n') s += "\\n";
+      else if (static_cast<unsigned char>(c) < 0x20) s += ' ';
+      else s += c;
+    }
+    return s + "\"}";
+  }
+
+  // Testi con la virgola decimale, come in pagina.
+  static std::string gradi(float t) {
+    if (std::isnan(t)) return "nessun valore";
+    char b[24];
+    std::snprintf(b, sizeof b, "%.1f °C", t);
+    for (char *p = b; *p; p++)
+      if (*p == '.') *p = ',';
+    return b;
+  }
+
+ private:
+  void cambia_guasto(Guasto g, const Ingressi &in) {
+    Guasto vecchio = notato_;
+    notato_ = g;
+    if (g == Guasto::NESSUNO && avvisato_ && (vecchio == Guasto::MUTO || vecchio == Guasto::FUORI_SCALA))
+      metti("✅ Termometro di nuovo regolare (" + gradi(in.temperatura) + "): regolazione ripresa.");
+    avvisato_ = false;  // il nuovo guasto si avvisa in passo(), appena consentito
+  }
+
+  void avvisa(Guasto g, const Termostato &t, const Ingressi &in, uint32_t ora) {
+    int k = static_cast<int>(g);
+    gia_[k] = true, quando_[k] = ora, avvisato_ = true;
+    if (g == Guasto::MUTO)
+      metti("⚠️ Termometro muto da più di " + intero(t.imp.muto_min) +
+            " min: caldaia spenta. Controllare la pila o la distanza dalla centralina.");
+    else if (g == Guasto::FUORI_SCALA)
+      metti("⚠️ Il termometro dà un valore impossibile (" + gradi(in.temperatura) + "): caldaia spenta.");
+    else
+      metti("⚠️ Caldaia accesa per " + intero(t.imp.max_acceso_h) +
+            (std::lround(t.imp.max_acceso_h) == 1 ? " ora" : " ore") +
+            " di fila: spenta per sicurezza. Riparte scegliendo di nuovo una modalità.");
+  }
+
+  std::string riepilogo(float pila) const {
+    std::string s = "📊 Oggi";
+    if (dalle_ > 0) s += " (dalle " + orario(dalle_) + ")";
+    unsigned m = static_cast<unsigned>(acceso_ms_ / 60000UL);
+    char b[48];
+    if (m == 0) s += ": caldaia mai accesa";
+    else std::snprintf(b, sizeof b, ": caldaia accesa %u h %02u min", m / 60, m % 60), s += b;
+    if (std::isnan(t_min_)) {
+      s += " · temperatura non disponibile";
+    } else {
+      s += " · minima " + gradi(t_min_) + " · massima " + gradi(t_max_);
+      if (peso_ > 0) s += " · media " + gradi(static_cast<float>(somma_ / peso_));
+    }
+    if (!std::isnan(pila)) s += " · pila " + intero(pila) + " %";
+    return s + ".";
+  }
+
+  void metti(const std::string &testo) {
+    ultimo_ = minuto_ >= 0 ? orario(minuto_) + " · " + testo : testo;
+    if (!attive_ || !configurate) return;
+    if (n_ == MAX_CODA) {  // piena: si perde il più vecchio, ma non quello in viaggio
+      int via = in_volo_ ? 1 : 0;
+      for (int i = via; i + 1 < n_; i++) coda_[i] = coda_[i + 1];
+      n_--;
+      persi_++;
+    }
+    coda_[n_++] = ultimo_;
+  }
+  void togli_primo() {
+    for (int i = 0; i + 1 < n_; i++) coda_[i] = coda_[i + 1];
+    if (n_ > 0) n_--;
+  }
+  uint32_t attesa_ms() const {
+    static const uint32_t s[] = {60, 120, 300, 900, 1800};
+    int i = tentativi_ < 1 ? 0 : tentativi_ > 5 ? 4 : tentativi_ - 1;
+    return s[i] * 1000UL;
+  }
+  static std::string orario(int minuto) {
+    char b[8];
+    std::snprintf(b, sizeof b, "%02d:%02d", (minuto / 60) % 24, minuto % 60);
+    return b;
+  }
+  static std::string intero(float x) { return std::to_string(static_cast<int>(std::lround(x))); }
+
+  bool attive_ = true;
+  // guasti
+  bool iniziato_ = false;
+  uint32_t t0_ = 0;
+  Guasto notato_ = Guasto::NESSUNO, cand_ = Guasto::NESSUNO;
+  uint32_t cand_da_ = 0;
+  bool avvisato_ = false;
+  bool gia_[4] = {};
+  uint32_t quando_[4] = {};
+  bool pila_avvisata_ = false;
+  // giorno
+  int minuto_ = -1, giorno_ = -1, dalle_ = 0;
+  bool riep_fatto_ = false;
+  uint32_t ultimo_ms_ = 0, acceso_ms_ = 0;
+  float t_min_ = NAN, t_max_ = NAN;
+  double somma_ = 0, peso_ = 0;
+  // coda e invii (tempo reale)
+  std::string coda_[MAX_CODA];
+  int n_ = 0, persi_ = 0, persi_detti_ = 0, tentativi_ = 0, inviati_ = 0, codice_ = 0;
+  bool in_volo_ = false;
+  uint32_t volo_da_ = 0, riprova_da_ = 0;
+  uint32_t inv_[MAX_ORA] = {};
+  bool inv_ok_[MAX_ORA] = {};
+  int inv_i_ = 0;
+  std::string ultimo_;
+};
+
 }  // namespace termo

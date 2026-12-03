@@ -14,6 +14,10 @@ smartphone sul Wi-Fi di casa. Niente cloud né account, spesa intorno ai 15 €.
 **Sicurezze:** se il termometro non risponde o dà valori assurdi la caldaia resta spenta; all'avvio il relè
 è aperto; tempo massimo di accensione; senza ora usa una temperatura di riserva.
 
+**Notifiche Telegram** (facoltative): avvisi quando qualcosa non va (termometro muto o con valori assurdi,
+tempo massimo, pila scarica), quando torna a posto, a fine vacanza e al riavvio, più un riepilogo alle 21.
+Mai a raffica: stesso avviso al massimo ogni 30 minuti, non più di 6 messaggi all'ora.
+
 ## La pagina
 
 Cinque schede: **Casa** (quadrante, − / + per un'ora, modalità), **Programma** (giorno per giorno, tre
@@ -90,12 +94,30 @@ Con il firmware normale, relè ancora scollegato dalla caldaia, guardando la pag
       riacceso il router torna da sola
 - [ ] riavvio senza Internet (router acceso ma senza linea) → temperatura di riserva, poi programma
 - [ ] due telefoni con la pagina aperta insieme, comandi da entrambi
-- [ ] 24–48 ore vicino alla caldaia, ancora scollegata: grafico, memoria libera, segnali stabili
+- [ ] Telegram: messaggio di prova dalla pagina; poi router acceso ma senza linea → la pagina resta
+      reattiva (un tentativo fallito ferma la centralina al massimo qualche secondo, e di rado)
+- [ ] memoria libera mentre parte un messaggio (l'HTTPS chiede ~40 KB): non deve scendere sotto ~30 KB
+- [ ] relè in «safe mode» (la modalità di recupero dopo 10 avvii falliti): col firmware di banco premere
+      «Prova safe mode» con la caldaia accesa → col tester il relè deve aprirsi e restare aperto;
+      dopo 5 minuti riparte da solo
+- [ ] 24–48 ore vicino alla caldaia, ancora scollegata: grafico, memoria libera, segnali stabili,
+      riepilogo Telegram alle 21
 
 Se Windows non permette di eseguire lo script: `powershell -ExecutionPolicy Bypass -File .\strumenti.ps1 prove`.
 
 Prima di compilare copia `firmware/secrets.yaml.example` in `firmware/secrets.yaml` e riempilo
 (Wi-Fi, password della pagina, MAC del termometro). `secrets.yaml` non va mai nel repository.
+
+### Telegram
+
+1. In Telegram scrivi a **@BotFather** → `/newbot` → scegli nome e username: ti dà il **token**.
+2. Scrivi un messaggio qualsiasi al tuo bot, poi apri nel browser
+   `https://api.telegram.org/bot<TOKEN>/getUpdates` e copia il numero dopo `"chat":{"id":`.
+3. Metti token e numero in `secrets.yaml` (`telegram_token`, `telegram_chat_id`) e ricarica il firmware.
+4. Nella pagina, Impostazioni → «Notifiche Telegram» → «Manda un messaggio di prova».
+
+Con i due campi vuoti le notifiche restano disattivate. Sul banco di prova gli scenari generano avvisi veri:
+se non li vuoi, metti «Spente» prima di lanciarli.
 
 ## File
 
