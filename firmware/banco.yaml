@@ -1,0 +1,181 @@
+# FIRMWARE DI BANCO: solo per le prove sul tavolo, MAI con il relè collegato alla caldaia.
+#
+# È il firmware vero (termostato.yaml, stessa logica) più le entità «Prova …» che permettono di
+# provare in pochi minuti quello che in casa succede in giorni:
+#   - temperatura finta al posto del termometro, con rampa (°C all'ora) e rumore
+#   - termometro muto, ora mancante, ora spostata (anche sul cambio dell'ora legale)
+#   - tempo della logica accelerato (Prova velocità 60 = un'ora in un minuto)
+#   - Wi-Fi spento per 2 minuti, riavvio
+#   - lettura del contatto del relè: COM a GND, NO a GPIO5 (facoltativo)
+# Gli scenari si eseguono con test/banco.py (.\strumenti.ps1 banco); «Prova fine» rimette tutto normale.
+#
+#   .\strumenti.ps1 carica-banco     poi la pagina su http://termostato-banco.local
+
+packages:
+  termostato: !include termostato.yaml
+
+esphome:
+  name: termostato-banco
+  friendly_name: Termostato banco
+
+interval:
+  - interval: 1s  # sul banco la regolazione va ogni secondo (col tempo accelerato 10 s sarebbero troppi)
+    then:
+      - lambda: |-
+          if (g_prova.temp_finta && !g_prova.muto) {
+            uint32_t ms = ora_ms();
+            g_prova.t += g_prova.rampa_h * (static_cast<uint32_t>(ms - g_prova.t_ms) / 3600000.0f);
+            g_prova.t_ms = ms;
+            float v = g_prova.t;
+            if (g_prova.rumore > 0) v += g_prova.rumore * ((esp_random() % 2001) / 1000.0f - 1.0f);
+            g_prova.dentro = true;   // passa dalla stessa strada del termometro vero
+            id(temperatura).publish_state(v);
+            g_prova.dentro = false;
+          }
+          auto t = ora_logica(id(ora).now());
+          char b[24] = "";
+          if (t.is_valid()) t.strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S");
+          id(prova_orologio).publish_state(b);
+      - script.execute: regola
+
+text_sensor:
+  - platform: template
+    id: prova_orologio
+    name: Prova orologio  # ora vista dalla logica ("" = nessuna)
+    update_interval: never
+
+number:
+  - platform: template
+    name: Prova temperatura
+    min_value: -20
+    max_value: 60
+    step: 0.1
+    optimistic: true
+    set_action:
+      - lambda: |-
+          g_prova.temp_finta = true;
+          g_prova.t = x;
+          g_prova.t_ms = ora_ms();
+  - platform: template
+    id: prova_rampa
+    name: Prova rampa  # °C all'ora, nel tempo della logica
+    min_value: -20
+    max_value: 20
+    step: 0.1
+    initial_value: 0
+    optimistic: true
+    set_action:
+      - lambda: g_prova.rampa_h = x;
+  - platform: template
+    id: prova_rumore
+    name: Prova rumore  # ± °C su ogni dato
+    min_value: 0
+    max_value: 1
+    step: 0.05
+    initial_value: 0
+    optimistic: true
+    set_action:
+      - lambda: g_prova.rumore = x;
+  - platform: template
+    id: prova_vel
+    name: Prova velocità
+    min_value: 1
+    max_value: 600
+    step: 1
+    initial_value: 1
+    optimistic: true
+    set_action:
+      - lambda: prova_velocita(static_cast<uint32_t>(x));
+
+text:
+  - platform: template
+    id: prova_ora
+    name: Prova ora  # "AAAA-MM-GG HH:MM" ora locale; vuoto = ora vera
+    mode: text
+    max_length: 20
+    optimistic: false
+    set_action:
+      - lambda: |-
+          int a, me, g, h, mi;
+          if (std::sscanf(x.c_str(), "%d-%d-%d %d:%d", &a, &me, &g, &h, &mi) == 5) {
+            ESPTime t{};
+            t.year = a; t.month = me; t.day_of_month = g; t.hour = h; t.minute = mi; t.second = 0;
+            t.recalc_timestamp_local();
+            g_prova.ora_finta = true;
+            g_prova.epoch0 = t.timestamp;
+            g_prova.epoch_ms = ora_ms();
+          } else {
+            g_prova.ora_finta = false;
+          }
+          id(prova_ora).publish_state(x);
+      - script.execute: regola
+
+switch:
+  - platform: template
+    id: prova_muto
+    name: Prova termometro muto
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: g_prova.muto = true;
+    turn_off_action:
+      - lambda: g_prova.muto = false;
+  - platform: template
+    id: prova_senza_ora
+    name: Prova senza ora
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: g_prova.senza_ora = true;
+      - script.execute: regola
+    turn_off_action:
+      - lambda: g_prova.senza_ora = false;
+      - script.execute: regola
+
+button:
+  - platform: template
+    name: Prova temperatura assente  # dato non valido (NaN) dal termometro
+    on_press:
+      - lambda: |-
+          g_prova.temp_finta = true;
+          g_prova.t = NAN;
+          g_prova.t_ms = ora_ms();
+  - platform: template
+    name: Prova Wi-Fi spento  # 2 minuti senza rete: la regolazione deve continuare
+    on_press:
+      - wifi.disable:
+      - delay: 120s
+      - wifi.enable:
+  - platform: restart
+    name: Prova riavvio
+  - platform: template
+    name: Prova fine  # tutto come nel firmware normale (il tempo non torna indietro)
+    on_press:
+      - lambda: |-
+          prova_velocita(1);
+          g_prova.ora_finta = false;
+          g_prova.senza_ora = false;
+          g_prova.temp_finta = false;
+          g_prova.t = NAN;
+          g_prova.rampa_h = 0;
+          g_prova.rumore = 0;
+          g_prova.muto = false;
+          id(prova_vel).publish_state(1);
+          id(prova_rampa).publish_state(0);
+          id(prova_rumore).publish_state(0);
+          id(prova_muto).publish_state(false);
+          id(prova_senza_ora).publish_state(false);
+          id(prova_ora).publish_state("");
+      - script.execute: regola
+
+binary_sensor:
+  - platform: gpio
+    name: Prova contatto relè  # COM a GND, NO a GPIO5: acceso = contatto chiuso davvero
+    pin:
+      number: GPIO5
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on_off: 20ms

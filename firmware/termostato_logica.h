@@ -260,19 +260,23 @@ inline const char *nome_guasto(Guasto g) {
 }
 
 // Stato compatto per la pagina, es.
-// {"m":"auto","f":"prog","l":"G","r":20.5,"g":"","c":1,"tr":0,"o":1,"a":12}
+// {"m":"auto","f":"prog","l":"G","r":20.5,"g":"","c":1,"tr":0,"o":1,"a":12,"t":19.84}
 //   m modalità, f fonte, l livello, r richiesta (null = nessuna), g guasto, c caldaia accesa,
-//   tr secondi rimasti della temporanea, o orologio valido, a secondi dall'ultimo dato (-1 = mai)
+//   tr secondi rimasti della temporanea, o orologio valido, a secondi dall'ultimo dato (-1 = mai),
+//   t temperatura usata per decidere (null = nessuna; serve alle prove di banco)
 inline std::string stato_json(const Termostato &t, const Uscita &u, const Ingressi &in) {
   char r[12] = "null";
   if (!std::isnan(u.richiesta)) std::snprintf(r, sizeof r, "%.1f", u.richiesta);
   long eta = in.lettura ? static_cast<long>(static_cast<uint32_t>(in.ora_ms - in.lettura_ms) / 1000) : -1;
   char l[2] = {u.livello, 0};
+  char tt[12] = "null";
+  if (in.lettura && !std::isnan(in.temperatura) && std::fabs(in.temperatura) < 1000.0f)
+    std::snprintf(tt, sizeof tt, "%.2f", in.temperatura);
   char b[192];
   std::snprintf(b, sizeof b,
-                "{\"m\":\"%s\",\"f\":\"%s\",\"l\":\"%s\",\"r\":%s,\"g\":\"%s\",\"c\":%d,\"tr\":%u,\"o\":%d,\"a\":%ld}",
+                "{\"m\":\"%s\",\"f\":\"%s\",\"l\":\"%s\",\"r\":%s,\"g\":\"%s\",\"c\":%d,\"tr\":%u,\"o\":%d,\"a\":%ld,\"t\":%s}",
                 nome_modo(t.modo()), nome_fonte(u.fonte), l, r, nome_guasto(u.guasto), u.rele ? 1 : 0,
-                static_cast<unsigned>(u.temporanea_resta_s), in.orologio ? 1 : 0, eta);
+                static_cast<unsigned>(u.temporanea_resta_s), in.orologio ? 1 : 0, eta, tt);
   return b;
 }
 

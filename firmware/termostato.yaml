@@ -90,9 +90,9 @@ script:
     mode: single
     then:
       - lambda: |-
-          auto adesso = id(ora).now();
+          auto adesso = ora_logica(id(ora).now());  // ora vera (sul banco può essere finta)
           termo::Ingressi in;
-          in.ora_ms = millis();
+          in.ora_ms = ora_ms();                    // millis() (sul banco può essere accelerato)
           in.orologio = adesso.is_valid();
           if (in.orologio) {
             in.giorno = (adesso.day_of_week + 5) % 7;  // ESPHome: 1 = domenica → 0 = lunedì
@@ -127,7 +127,7 @@ interval:
     then:
       - lambda: |-
           bool buona = g_ultima.guasto != termo::Guasto::MUTO && g_ultima.guasto != termo::Guasto::FUORI_SCALA;
-          auto adesso = id(ora).now();
+          auto adesso = ora_logica(id(ora).now());
           g_storico.aggiungi(buona ? id(temperatura).state : NAN, g_ultima.richiesta, g_ultima.rele,
                                    adesso.is_valid() ? (int64_t) adesso.timestamp : 0);
           id(storico).publish_state(g_storico.testo());
@@ -156,9 +156,10 @@ sensor:
       name: Temperatura
       on_value:
         - lambda: |-
+            if (!termometro_accetta()) return;  // sempre vero fuori dal banco di prova
             id(lettura_ok) = true;
-            id(lettura_ms) = millis();
-        - script.execute: regola
+            id(lettura_ms) = ora_ms();
+            id(regola).execute();
     humidity:
       name: Umidità
     battery_level:
@@ -269,7 +270,7 @@ number:
       return g_logica.temporanea_attiva() ? g_ultima.richiesta : NAN;
     update_interval: 10s
     set_action:
-      - lambda: g_logica.temporanea(x, millis());
+      - lambda: g_logica.temporanea(x, ora_ms());
       - script.execute: regola
       - component.update: temporanea
 

@@ -101,7 +101,9 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   binary_sensor Caldaia accesa; Indirizzo IP, Rete Wi-Fi, Versione.
 - **Stato** (JSON): `{"m":"auto|manuale|spento|vacanza","f":"prog|temp|manuale|vacanza|riserva|","l":"G|R|N|",
   "r":20.5|null,"g":"|muto|scala|maxon","c":0|1,"tr":<secondi rimasti della temporanea>,
-  "o":<ora valida 0|1>,"a":<secondi dall'ultimo dato del termometro, -1 = mai>}`.
+  "o":<ora valida 0|1>,"a":<secondi dall'ultimo dato del termometro, -1 = mai>,"t":<temperatura usata per decidere|null>}`.
+  Attenzione: in ESPHome `on_value` (quindi regolazione e Stato) parte PRIMA che la pagina riceva il nuovo
+  valore del sensore; per sapere su quale temperatura ha deciso la logica usare `t`.
   I testi degli avvisi (codice `g`) li scrive la pagina (`faultText` in `termostato.js`).
 - **Storico**: `300;<epoch ultimo punto o 0>;` + 4 caratteri base64url per punto (vedi `Storico` nel `.h`).
 
@@ -112,8 +114,10 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   rinomina un'entità va cambiata anche la pagina). Ping ogni 10 s: senza notizie per 25 s riapre la connessione.
 - Comandi: `POST /dominio/Nome/azione`, corpo form (`value=` per number/text/datetime, `option=` per select,
   `press` per il button). Vacanza = Temperatura vacanza → Fine vacanza (`YYYY-MM-DD HH:MM:SS`, ora locale) → Modalità.
-- `test/finta_centralina.py` (`.\strumenti.ps1 finta`, http://localhost:8080): stesso protocollo, stessi
-  formati di Stato e Storico, regolazione semplificata; `POST /finta/muto|ora|scala` accende e spegne i guasti.
+- `test/finta_centralina.py` (`.\strumenti.ps1 finta [--banco]`, http://127.0.0.1:8080): stesso protocollo;
+  la regolazione è quella VERA (`termostato_logica.h` compilata in `test/ponte_logica.exe`, comandi a righe
+  su stdin/stdout). Stato e Caldaia accesa escono a ogni passo, come sul firmware. `POST /finta/muto|ora|scala`
+  per provare la pagina a mano; `FINTA_PONTE=<exe>` per provare una logica modificata.
   Provato il 3/12/2026: temporanea, Riprendi, modalità, grafico, termometro muto, ora mancante,
   impostazioni, programma, vacanza; anteprima con `simulazione.js` ancora funzionante.
 - Da verificare sulla centralina vera: autenticazione digest con EventSource/fetch, ora locale di «Fine vacanza».
@@ -134,9 +138,29 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 - Da fare con l'hardware: `carico` sulla centralina vera (quante pagine regge il web_server, memoria),
   e una notte con la pagina aperta.
 
+## Banco di prova per quando arriva l'hardware (3/12/2026)
+
+- `firmware/banco.yaml` = `termostato.yaml` (package, stessa logica) + entità «Prova …»: temperatura finta
+  con rampa e rumore, termometro muto, ora spostata / mancante, tempo della logica accelerato (Prova velocità),
+  Wi-Fi spento 2 min, riavvio, «Prova fine», contatto del relè letto su GPIO5 (COM a GND, NO a GPIO5).
+  Regolazione ogni 1 s. Nome `termostato-banco`. La pagina mostra «FIRMWARE DI PROVA». MAI alla caldaia.
+- Punti di iniezione in `termostato_globali.h` (`g_prova`, `ora_ms()`, `ora_logica()`, `termometro_accetta()`):
+  presenti anche nel firmware normale ma inerti (nessuna entità li cambia): `ora_ms()` = `millis()`.
+- `test/banco.py` (`.\strumenti.ps1 banco [url utente] [--solo …] [--contatto] [--senza-wifi]`): 10 scenari
+  (isteresi con rampa e rumore, programma/giorni/ora legale e solare, temporanea, muto, fuori scala, tempo
+  massimo, vacanza, senza ora, Wi-Fi, riavvio) + controllo continuo su ogni Stato: mai caldaia accesa con
+  avviso, in Spento o senza richiesta. Rimette le impostazioni iniziali. Sul vero chiede conferma che il relè
+  sia scollegato. Durata ~4 min con la finta (Wi-Fi 20 s), ~6 min sul banco (Wi-Fi 2 min).
+- Provato il 3/12/2026 sulla finta centralina: 71 verifiche passate; inserendo uno alla volta tre errori
+  nella logica (muto, tempo massimo, differenziale) gli scenari falliscono. Firmware di banco compilato
+  (RAM 44 %, flash 75 %).
+- Da vedere sul vero: l'impostazione cambiata un attimo prima del riavvio resta? (ESPHome salva in flash
+  ogni minuto; il riavvio da pulsante dovrebbe salvare prima). Togliendo la corrente invece può perdersi.
+
 ## Strumenti (tutto dentro la cartella del progetto)
 
-- `.\strumenti.ps1 installa | prove | stress | config | compila | carica | log | finta | carico` — vedi il file.
+- `.\strumenti.ps1 installa | prove | stress | config | compila | carica | log | finta | carico`
+  `| compila-banco | carica-banco | log-banco | banco` — vedi il file.
   `.venv\` (ESPHome + compilatore Zig, ~0,5 GB) e `.tools\` (ESP-IDF, cache, ~3 GB) sono ignorati da git.
 - Senza `strumenti.ps1` ESPHome mette ESP-IDF in `AppData\Local\esphome`: usare sempre lo script
   (imposta `ESPHOME_ESP_IDF_PREFIX` ecc.). ESP-IDF non compila da Git Bash (MSYS): usare PowerShell.
@@ -146,7 +170,8 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 
 1. Arrivo materiale: PVVX sul termometro (Chrome / Bluefy su iPhone, `pvvx.github.io/ATC_MiThermometer/TelinkMiFlasher.html`).
 2. Firmware di prova (BLE + Wi-Fi + pagina + un messaggio Telegram), 24–48 h vicino alla caldaia.
-3. Firmware completo, prove delle sicurezze a banco (togliere la pila al termometro, ecc.).
+3. Firmware di banco + `.\strumenti.ps1 banco` (relè scollegato dalla caldaia), poi la lista di prove a mano
+   del README; infine firmware normale.
 4. Collegamento alla caldaia.
 
 ## Regole

@@ -1,0 +1,72 @@
+// Ponte tra la finta centralina (Python) e la logica VERA (firmware/termostato_logica.h):
+// una riga di comando in ingresso, una riga di risposta in uscita.
+//
+//   modo <0..3>                    0 Automatico, 1 Manuale, 2 Spento, 3 Vacanza   → ok
+//   fine <epoch>                   fine della vacanza                             → ok
+//   tmp <t> <ms> | annulla         temporanea / Riprendi programma                → ok
+//   imp <nome> <valore>            giorno ridotta notte manuale vacanza isteresi max muto riserva → ok
+//   prog <testo>                   → ok | no (programma non valido, ignorato come nel firmware)
+//   passo <ms> <orologio> <giorno> <minuto> <epoch> <lettura> <temp|nan> <lettura_ms>
+//                                  → JSON di Stato (come il firmware) + " " + temporanea attiva 0|1
+//   storico <t|nan> <r|nan> <h> <epoch>  → testo dello Storico
+#include "../firmware/termostato_logica.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+using namespace termo;
+
+static float num(const std::string &s) { return s == "nan" ? NAN : std::strtof(s.c_str(), nullptr); }
+
+int main() {
+  std::ios::sync_with_stdio(false);
+  Termostato t;
+  Storico st;
+  std::string riga;
+  while (std::getline(std::cin, riga)) {
+    if (!riga.empty() && riga.back() == '\r') riga.pop_back();
+    if (riga.rfind("\xEF\xBB\xBF", 0) == 0) riga.erase(0, 3);  // BOM (PowerShell)
+    std::istringstream in(riga);
+    std::string c;
+    in >> c;
+    if (c == "modo") {
+      int m; in >> m; t.imposta_modo(static_cast<Modo>(m)); std::cout << "ok";
+    } else if (c == "fine") {
+      long long e; in >> e; t.imposta_fine_vacanza(e); std::cout << "ok";
+    } else if (c == "tmp") {
+      std::string v; uint32_t ms; in >> v >> ms; t.temporanea(num(v), ms); std::cout << "ok";
+    } else if (c == "annulla") {
+      t.annulla_temporanea(); std::cout << "ok";
+    } else if (c == "imp") {
+      std::string n, v; in >> n >> v; float x = num(v);
+      if (n == "giorno") t.imp.giorno = x; else if (n == "ridotta") t.imp.ridotta = x;
+      else if (n == "notte") t.imp.notte = x; else if (n == "manuale") t.imp.manuale = x;
+      else if (n == "vacanza") t.imp.vacanza = x; else if (n == "isteresi") t.imp.isteresi = x;
+      else if (n == "max") t.imp.max_acceso_h = x; else if (n == "muto") t.imp.muto_min = x;
+      else if (n == "riserva") t.imp.riserva = x;
+      std::cout << "ok";
+    } else if (c == "prog") {
+      std::string s; in >> s; Programma p;
+      bool ok = leggi_programma(s, p);
+      if (ok) t.prog = p;
+      std::cout << (ok ? "ok" : "no");
+    } else if (c == "passo") {
+      Ingressi i; int orologio, lettura; long long epoch; std::string temp;
+      in >> i.ora_ms >> orologio >> i.giorno >> i.minuto >> epoch >> lettura >> temp >> i.lettura_ms;
+      i.orologio = orologio; i.epoch = epoch; i.lettura = lettura; i.temperatura = num(temp);
+      Uscita u = t.passo(i);
+      std::cout << stato_json(t, u, i) << ' ' << (t.temporanea_attiva() ? 1 : 0);
+    } else if (c == "storico") {
+      std::string tv, rv; int h; long long e; in >> tv >> rv >> h >> e;
+      st.aggiungi(num(tv), num(rv), h, e);
+      std::cout << st.testo();
+    } else {
+      std::cout << "errore";
+    }
+    std::cout << '\n' << std::flush;
+  }
+  return 0;
+}

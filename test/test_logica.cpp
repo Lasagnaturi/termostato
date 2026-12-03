@@ -230,19 +230,19 @@ static void testi() {
   in.lettura_ms = 1000;  // ultimo dato 12 s fa
   Uscita u = t.passo(in);
   VERIFICA(stato_json(t, u, in) ==
-           "{\"m\":\"auto\",\"f\":\"prog\",\"l\":\"G\",\"r\":20.5,\"g\":\"\",\"c\":1,\"tr\":0,\"o\":1,\"a\":12}");
+           "{\"m\":\"auto\",\"f\":\"prog\",\"l\":\"G\",\"r\":20.5,\"g\":\"\",\"c\":1,\"tr\":0,\"o\":1,\"a\":12,\"t\":20.00}");
   t.imposta_modo(Modo::SPENTO);
   in.orologio = false;
   in.lettura = false;
   u = t.passo(in);
   VERIFICA(stato_json(t, u, in) ==
-           "{\"m\":\"spento\",\"f\":\"\",\"l\":\"\",\"r\":null,\"g\":\"muto\",\"c\":0,\"tr\":0,\"o\":0,\"a\":-1}");
+           "{\"m\":\"spento\",\"f\":\"\",\"l\":\"\",\"r\":null,\"g\":\"muto\",\"c\":0,\"tr\":0,\"o\":0,\"a\":-1,\"t\":null}");
   t.imposta_modo(Modo::AUTOMATICO);
   t.temporanea(22.0f, 0);
   in = ingresso(20.0f, 0, 7, 0, 600000);
   u = t.passo(in);
   VERIFICA(stato_json(t, u, in) ==
-           "{\"m\":\"auto\",\"f\":\"temp\",\"l\":\"\",\"r\":22.0,\"g\":\"\",\"c\":1,\"tr\":3000,\"o\":1,\"a\":0}");
+           "{\"m\":\"auto\",\"f\":\"temp\",\"l\":\"\",\"r\":22.0,\"g\":\"\",\"c\":1,\"tr\":3000,\"o\":1,\"a\":0,\"t\":20.00}");
 
   CASO("storico: codifica e giro dopo 288 punti");
   Storico s;

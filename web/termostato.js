@@ -213,6 +213,7 @@ function faultText(code) {   // codici del campo "g" di Stato (termostato_logica
 }
 function alerts() {
   var h = '';
+  if (S.banco) h += '<div class="t-alert" role="alert">' + icon('alert') + '<div><b>FIRMWARE DI PROVA</b>Solo per il banco: non collegare il relè alla caldaia.</div></div>';
   if (!S.connected) h += '<div class="t-alert" role="alert">' + icon('alert') + '<div><b>Centralina non raggiungibile</b>I dati mostrati potrebbero essere vecchi.</div></div>';
   if (S.fault) { var f = faultText(S.fault.code); h += '<div class="t-alert" role="alert">' + icon('alert') + '<div><b>' + f[0] + '</b>' + esc(f[1]) + '</div></div>'; }
   if (!S.timeOk && S.mode === 'auto') h += '<div class="t-alert info">' + icon('info') + '<div><b>Ora non sincronizzata</b>Il programma è sospeso: tengo ' + fDeg(S.settings.riserva) + ' finché torna Internet.</div></div>';
@@ -683,6 +684,7 @@ function esphome() {
   }
   function apply(d) {
     var id = String(d.id || ''), k = id.indexOf('/'), dom = id.slice(0, k), name = id.slice(k + 1), v = d.value;
+    if (name.indexOf('Prova ') === 0) st.banco = true;   // entità che esistono solo nel firmware di banco
     if (dom === 'sensor' && SENS[name]) SENS[name](num(v));
     else if (dom === 'binary_sensor' && name === 'Caldaia accesa') st.heating = !!v;
     else if (dom === 'text_sensor') {

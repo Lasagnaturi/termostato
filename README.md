@@ -43,12 +43,54 @@ Tutti gli strumenti (ESPHome, compilatore) si installano **dentro la cartella de
 .\strumenti.ps1 finta       # finta centralina sul PC: la pagina vera su http://localhost:8080
 ```
 
-La finta centralina (`test/finta_centralina.py`, solo Python) risponde come il firmware: serve a provare
-la pagina e i comandi senza hardware. I guasti si simulano con `POST /finta/muto`, `/finta/ora`, `/finta/scala`.
+La finta centralina (`test/finta_centralina.py`) risponde come il firmware e usa la stessa logica
+(compilata in `test/ponte_logica.exe`): serve a provare la pagina e i comandi senza hardware.
+I guasti si simulano con `POST /finta/muto`, `/finta/ora`, `/finta/scala`.
 
 `.\strumenti.ps1 carico` è una prova di carico via HTTP (più pagine aperte, raffiche di comandi, comandi
 sbagliati); con `.\strumenti.ps1 carico http://termostato.local utente` si prova la centralina vera,
 usando solo comandi che non cambiano nulla.
+
+## Banco di prova (quando arriva il materiale)
+
+Prima di collegare la caldaia, tutti gli scenari si provano sul tavolo in pochi minuti con il
+**firmware di banco** (`firmware/banco.yaml`): è il firmware vero più dei comandi «Prova …» che
+iniettano temperatura (anche a rampa e con rumore), termometro muto, ora spostata o mancante,
+Wi-Fi spento, riavvio, e accelerano il tempo (un'ora in un minuto). La pagina mostra «FIRMWARE DI PROVA».
+
+**Il relè non deve essere collegato alla caldaia.** Facoltativo ma consigliato: un filo dal COM del relè
+a GND e uno dal NO a GPIO5, così le prove leggono se il contatto si chiude davvero (`--contatto`).
+
+```
+.\strumenti.ps1 carica-banco                                      # una volta, via USB
+.\strumenti.ps1 banco http://termostato-banco.local utente        # 10 scenari, circa 6 minuti
+.\strumenti.ps1 banco http://termostato-banco.local utente --contatto
+.\strumenti.ps1 carico http://termostato-banco.local utente       # più telefoni insieme
+.\strumenti.ps1 carica                                            # alla fine: firmware normale, via USB
+```
+
+Gli scenari (`.\strumenti.ps1 banco --elenco`): temperatura che scende e sale piano (accensione sotto il
+differenziale, spegnimento alla temperatura, niente accendi-spegni con il rumore), passaggi del programma,
+giorni della settimana, ora legale e solare, − / + per un'ora, termometro muto, valori assurdi, tempo
+massimo, fine vacanza, senza ora, Wi-Fi assente, riavvio. Durante tutti gli scenari ogni stato viene
+controllato: mai caldaia accesa con un avviso, in Spento o senza temperatura richiesta.
+Le stesse prove girano anche senza hardware: `.\strumenti.ps1 finta --banco` e, in un'altra finestra,
+`.\strumenti.ps1 banco`.
+
+### Prove a mano (non si automatizzano)
+
+Con il firmware normale, relè ancora scollegato dalla caldaia, guardando la pagina:
+
+- [ ] togliere la pila al termometro → dopo il tempo impostato avviso «Termometro muto» e caldaia spenta;
+      rimessa la pila riparte da sola
+- [ ] allontanare il termometro (altre stanze, piani) → annotare fin dove arriva il segnale Bluetooth
+- [ ] staccare la corrente alla centralina con la caldaia accesa → alla riaccensione relè aperto finché
+      non arriva un dato, impostazioni conservate (cambiate da più di un minuto)
+- [ ] spegnere il router → la regolazione continua; la rete «Termostato» (192.168.4.1) mostra la pagina;
+      riacceso il router torna da sola
+- [ ] riavvio senza Internet (router acceso ma senza linea) → temperatura di riserva, poi programma
+- [ ] due telefoni con la pagina aperta insieme, comandi da entrambi
+- [ ] 24–48 ore vicino alla caldaia, ancora scollegata: grafico, memoria libera, segnali stabili
 
 Se Windows non permette di eseguire lo script: `powershell -ExecutionPolicy Bypass -File .\strumenti.ps1 prove`.
 
@@ -62,7 +104,9 @@ Prima di compilare copia `firmware/secrets.yaml.example` in `firmware/secrets.ya
 | `firmware/termostato.yaml` | firmware ESPHome: sensori, relè, impostazioni, pagina |
 | `firmware/termostato_logica.h` | logica e sicurezze, indipendenti da ESPHome |
 | `test/test_logica.cpp` | prove della logica sul PC |
-| `test/finta_centralina.py` | finta centralina per provare la pagina sul PC |
+| `firmware/banco.yaml` | firmware di banco: il firmware vero più i comandi di prova |
+| `test/banco.py` | scenari automatici sul banco (o sulla finta centralina) |
+| `test/finta_centralina.py`, `test/ponte_logica.cpp` | finta centralina con la logica vera |
 | `test/stress_logica.cpp`, `test/carico.py` | prove di resistenza della logica e di carico via HTTP |
 | `web/termostato.css`, `web/termostato.js` | la pagina, inclusa nel firmware |
 | `web/simulazione.js`, `web/anteprima.html` | solo per la prova con dati finti |

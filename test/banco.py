@@ -1,0 +1,511 @@
+r"""Scenari automatici sul banco di prova: firmware di banco (firmware/banco.yaml) oppure finta
+centralina con --banco. Il tempo della logica viene accelerato (Prova velocità), quindi ore e
+giorni passano in secondi; ogni scenario dice «passato» o «fallito» con il motivo.
+
+    .\strumenti.ps1 finta --banco                        (in un'altra finestra) poi:
+    .\strumenti.ps1 banco                                tutti gli scenari sulla finta centralina
+    .\strumenti.ps1 banco http://termostato-banco.local utente     sulla centralina di banco
+    opzioni: --solo isteresi,muto   --contatto (relè collegato a GPIO5)   --senza-wifi   --elenco
+
+Le impostazioni trovate all'inizio vengono rimesse alla fine (anche con Ctrl+C).
+IL RELÈ NON DEVE ESSERE COLLEGATO ALLA CALDAIA: la caldaia si accenderebbe e spegnerebbe di continuo.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PREDEFINITO = (
+    "0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|"
+    "0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0800G2300N|0000N0800G2230N"
+)
+STANDARD = {  # impostazioni da cui partono gli scenari (quelle predefinite del firmware)
+    "Giorno": 20.5, "Ridotta": 18, "Notte": 17, "Manuale": 20, "Temperatura vacanza": 12,
+    "Differenziale": 0.3, "Tempo massimo acceso": 4, "Termometro muto dopo": 5, "Temperatura senza ora": 17,
+}
+
+
+# ------------------------------------------------------------------ collegamento alla centralina
+class Centralina:
+    def __init__(self, base: str, opener) -> None:
+        self.base, self.opener = base, opener
+        self.stati: dict[str, dict] = {}
+        self.collegato = False
+        self.uptime: int | None = None
+        self.connessioni = 0
+        self.storia: list[tuple[float, int, float | None]] = []  # (istante, caldaia 0/1, temperatura che l'ha decisa)
+        self.violazioni: list[str] = []
+        self.orologi: list[str] = []                             # «Prova orologio» nell'ordine in cui arriva
+        self._c = None
+        self.fine = False
+        threading.Thread(target=self._eventi, daemon=True).start()
+
+    def _eventi(self) -> None:
+        while not self.fine:
+            try:
+                with self.opener.open(self.base + "/events", timeout=15) as r:
+                    self.stati = {}       # niente valori vecchi da prima di un riavvio o di un buco di rete
+                    self.uptime = None
+                    self.connessioni += 1
+                    self.collegato = True
+                    evento = ""
+                    for grezza in r:
+                        riga = grezza.decode("utf-8", "replace").strip()
+                        if riga.startswith("event:"):
+                            evento = riga[6:].strip()
+                        elif riga.startswith("data:") and evento == "state":
+                            self._stato(json.loads(riga[5:]))
+                        elif riga.startswith("data:") and evento == "ping":
+                            # secondi dall'avvio: arriva subito e ogni 10 s («In funzione da» solo ogni minuto)
+                            self.uptime = json.loads(riga[5:]).get("uptime", self.uptime)
+            except (OSError, ValueError):
+                pass
+            self.collegato = False
+            time.sleep(1)
+
+    def _stato(self, d: dict) -> None:
+        self.stati[d["id"]] = d
+        if d["id"] == "text_sensor/Prova orologio":
+            self.orologi.append(d.get("value") or "")
+        elif d["id"] == "text_sensor/Stato":
+            try:
+                s = json.loads(d["value"])
+            except ValueError:
+                return
+            c = s.get("c")
+            # regole che valgono sempre, controllate su OGNI stato ricevuto, in tutti gli scenari
+            if c == 1 and s.get("g"):
+                self.violazioni.append(f"caldaia accesa con avviso «{s.get('g')}»")
+            if c == 1 and s.get("m") == "spento":
+                self.violazioni.append("caldaia accesa in Spento")
+            if c == 1 and s.get("r") is None:
+                self.violazioni.append("caldaia accesa senza temperatura richiesta")
+            if c != self._c:  # la temperatura che ha deciso è nello Stato (il sensore arriva dopo)
+                self.storia.append((time.time(), c, s.get("t")))
+                self._c = c
+
+    # --- letture
+    def val(self, id_: str):
+        return self.stati.get(id_, {}).get("value")
+
+    def stato(self) -> dict:
+        try:
+            return json.loads(self.val("text_sensor/Stato") or "{}")
+        except ValueError:
+            return {}
+
+    def numero(self, nome: str) -> float:
+        try:
+            return float(self.val(f"number/{nome}"))
+        except (TypeError, ValueError):
+            return float("nan")
+
+    def orologio(self) -> str:
+        return self.val("text_sensor/Prova orologio") or ""
+
+    # --- comandi
+    def _post(self, dominio: str, nome: str, azione: str, **arg) -> int:
+        u = f"{self.base}/{dominio}/{urllib.parse.quote(nome)}/{azione}"
+        for _ in range(3):
+            try:
+                req = urllib.request.Request(u, data=urllib.parse.urlencode(arg).encode(), method="POST")
+                with self.opener.open(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+            except OSError:
+                time.sleep(1)
+        return 0
+
+    def imposta(self, nome: str, v) -> int:
+        return self._post("number", nome, "set", value=str(v))
+
+    def testo(self, nome: str, v: str) -> int:
+        return self._post("text", nome, "set", value=v)
+
+    def modalita(self, m: str) -> int:
+        return self._post("select", "Modalità", "set", option=m)
+
+    def premi(self, nome: str) -> int:
+        return self._post("button", nome, "press")
+
+    def interruttore(self, nome: str, acceso: bool) -> int:
+        return self._post("switch", nome, "turn_on" if acceso else "turn_off")
+
+    def fine_vacanza(self, v: str) -> int:
+        return self._post("datetime", "Fine vacanza", "set", value=v)
+
+    def attendi(self, cond, limite: float) -> tuple[bool, float]:
+        t0 = time.time()
+        while time.time() - t0 < limite:
+            try:
+                if cond():
+                    return True, time.time() - t0
+            except (KeyError, TypeError, ValueError):
+                pass
+            time.sleep(0.1)
+        return False, time.time() - t0
+
+
+# ------------------------------------------------------------------ risultati
+class Esiti:
+    def __init__(self) -> None:
+        self.righe: list[tuple[str, str, bool, str]] = []
+        self.scenario = ""
+
+    def verifica(self, descrizione: str, ok: bool, dettaglio: str = "") -> bool:
+        self.righe.append((self.scenario, descrizione, ok, dettaglio))
+        print(f"   {'ok ' if ok else 'NO '} {descrizione}{'  (' + dettaglio + ')' if dettaglio else ''}", flush=True)
+        return ok
+
+
+E = Esiti()
+OPZ: argparse.Namespace
+
+
+def prepara(c: Centralina, vel: int = 60, ora: str | None = None, temp: float | None = None, modo: str = "Manuale") -> None:
+    """Punto di partenza comune: niente iniezioni, impostazioni standard, poi quelle chieste."""
+    c.premi("Prova fine")
+    c.interruttore("Prova termometro muto", False)
+    c.interruttore("Prova senza ora", False)
+    for nome, v in STANDARD.items():
+        if abs(c.numero(nome) - v) > 1e-3:
+            c.imposta(nome, v)
+    if c.val("text/Programma") != PREDEFINITO:
+        c.testo("Programma", PREDEFINITO)
+    c.imposta("Prova velocità", vel)
+    if ora:
+        c.testo("Prova ora", ora)
+    if temp is not None:
+        c.imposta("Prova temperatura", temp)
+    c.modalita(modo)
+    time.sleep(1.5)
+
+
+def caldaia(c: Centralina, accesa: bool, limite: float = 4) -> tuple[bool, float]:
+    return c.attendi(lambda: c.stato().get("c") == int(accesa), limite)
+
+
+def contatto(c: Centralina) -> None:
+    if OPZ.contatto:
+        time.sleep(1)
+        rele = c.val("binary_sensor/Caldaia accesa")
+        E.verifica("il contatto del relè segue la caldaia", c.val("binary_sensor/Prova contatto relè") == rele,
+                   f"caldaia {'accesa' if rele else 'spenta'}")
+
+
+# ------------------------------------------------------------------ scenari
+def isteresi(c: Centralina) -> None:
+    """Temperatura che scende e risale piano attorno a 20 °C (Manuale, differenziale 0,3)."""
+    prepara(c, vel=60, temp=20.5)
+    E.verifica("a 20,5 °C la caldaia è spenta", caldaia(c, False)[0])
+    n = len(c.storia)
+    c.imposta("Prova rampa", -3)  # −3 °C all'ora = −0,05 °C al secondo a velocità 60
+    ok, s = caldaia(c, True, 40)
+    t = c.storia[-1][2] if ok and len(c.storia) > n else None
+    E.verifica("scendendo si accende tra 19,55 e 19,70 °C", ok and t is not None and 19.55 <= t <= 19.70,
+               f"accesa a {t} °C dopo {s:.0f} s")
+    contatto(c)
+    c.imposta("Prova rampa", 3)
+    ok, s = caldaia(c, False, 40)
+    t = c.storia[-1][2] if ok else None
+    E.verifica("salendo si spegne a 20,0 °C (fino a 20,1)", ok and t is not None and 20.0 <= t <= 20.1,
+               f"spenta a {t} °C dopo {s:.0f} s")
+    contatto(c)
+    c.imposta("Prova rampa", 0)
+    c.imposta("Prova temperatura", 19.85)
+    c.imposta("Prova rumore", 0.1)  # dati tra 19,75 e 19,95: dentro il differenziale
+    time.sleep(1.5)
+    n = len(c.storia)
+    time.sleep(20)
+    E.verifica("con il rumore nel differenziale nessun accendi-spegni", len(c.storia) == n,
+               f"{len(c.storia) - n} cambi in 20 s")
+    c.imposta("Prova rumore", 0)
+
+
+def programma(c: Centralina) -> None:
+    """Passaggi del programma, giorni della settimana, ora legale."""
+    prepara(c, vel=60, ora="2026-12-07 06:28", temp=19, modo="Automatico")  # lunedì
+    E.verifica("lunedì 06:28 → Notte", c.attendi(lambda: c.stato().get("l") == "N", 4)[0], c.orologio())
+    ok, _ = c.attendi(lambda: c.stato().get("l") == "G", 10)
+    ora = c.orologio()
+    E.verifica("lunedì alle 06:30 passa a Giorno (20,5 °C)", ok and ora[11:16] >= "06:30" and c.stato().get("r") == 20.5,
+               f"alle {ora[11:16]}")
+    for quando, livello, testo in (("2026-12-12 07:00", "N", "sabato 07:00 → Notte (il sabato Giorno parte alle 08:00)"),
+                                   ("2026-12-12 08:00", "G", "sabato 08:00 → Giorno"),
+                                   ("2026-12-13 23:00", "N", "domenica 23:00 → Notte"),
+                                   ("2026-12-09 12:00", "R", "mercoledì 12:00 → Ridotta (18 °C)")):
+        c.testo("Prova ora", quando)
+        E.verifica(testo, c.attendi(lambda: c.stato().get("l") == livello, 4)[0], c.orologio())
+    c.testo("Prova ora", "2026-12-11 22:28")  # venerdì
+    ok, _ = c.attendi(lambda: c.stato().get("l") == "N", 10)
+    E.verifica("venerdì alle 22:30 passa a Notte", ok and c.orologio()[11:16] >= "22:30", c.orologio()[11:16])
+
+    # ora legale: 28/3/2027 alle 02:00 le lancette vanno alle 03:00
+    n = len(c.orologi)
+    c.testo("Prova ora", "2027-03-28 01:58")
+    ok, _ = c.attendi(lambda: c.orologio()[11:13] == "03", 10)
+    ore = {o[11:13] for o in c.orologi[n:] if o.startswith("2027-03-28")}
+    E.verifica("ora legale (marzo): dalle 01:5x si passa alle 03:00, le 02 non esistono", ok and "02" not in ore,
+               f"ore viste: {sorted(ore)}")
+    # ora solare: 31/10/2027 alle 03:00 le lancette tornano alle 02:00
+    c.imposta("Prova velocità", 300)
+    n = len(c.orologi)
+    c.testo("Prova ora", "2027-10-31 01:58")
+    def tornata():
+        v = [o[11:16] for o in c.orologi[n:] if o.startswith("2027-10-31")]
+        return any(b < a and a[:2] == "02" for a, b in zip(v, v[1:]))
+    ok, s = c.attendi(tornata, 40)
+    E.verifica("ora solare (ottobre): dopo le 02:59 si torna alle 02:00", ok, f"dopo {s:.0f} s")
+    E.verifica("…e la regolazione continua (domenica notte → Notte)", c.stato().get("l") == "N" and c.stato().get("o") == 1)
+
+
+def temporanea(c: Centralina) -> None:
+    """− / + in Automatico: un'ora, poi il programma; Riprendi; non vale fuori da Automatico."""
+    prepara(c, vel=60, ora="2026-12-07 10:00", temp=18.5, modo="Automatico")  # lunedì Ridotta 18 °C
+    E.verifica("lunedì 10:00 → Ridotta 18 °C, caldaia spenta a 18,5 °C",
+               c.attendi(lambda: c.stato().get("r") == 18.0 and c.stato().get("c") == 0, 4)[0])
+    c.imposta("Temporanea", 21)
+    ok, _ = c.attendi(lambda: c.stato().get("f") == "temp" and c.stato().get("c") == 1, 4)
+    tr = c.stato().get("tr", 0)
+    E.verifica("temporanea 21 °C: caldaia accesa, un'ora davanti", ok and 3300 <= tr <= 3600, f"rimangono {tr} s")
+    ok, s = c.attendi(lambda: c.stato().get("f") == "prog", 90)
+    E.verifica("dopo un'ora (60 s a velocità 60) torna al programma", ok and 50 <= s <= 75, f"dopo {s:.0f} s")
+    E.verifica("…e la caldaia si spegne (18,5 °C > 18 °C)", caldaia(c, False)[0])
+    c.imposta("Temporanea", 21)
+    c.attendi(lambda: c.stato().get("f") == "temp", 4)
+    c.premi("Riprendi programma")
+    E.verifica("«Riprendi programma» annulla subito la temporanea", c.attendi(lambda: c.stato().get("f") == "prog", 4)[0])
+    c.imposta("Temporanea", 22)
+    c.attendi(lambda: c.stato().get("f") == "temp", 4)
+    c.modalita("Automatico")
+    E.verifica("scegliere di nuovo Automatico annulla la temporanea", c.attendi(lambda: c.stato().get("f") == "prog", 4)[0])
+    c.modalita("Manuale")
+    c.imposta("Temporanea", 25)
+    time.sleep(2)
+    E.verifica("in Manuale la temporanea non vale", c.stato().get("f") == "manuale" and c.stato().get("r") == 20.0)
+
+
+def muto(c: Centralina) -> None:
+    """Termometro che smette di trasmettere e poi riprende."""
+    prepara(c, vel=60, temp=18)
+    E.verifica("Manuale 20 °C a 18 °C: caldaia accesa", caldaia(c, True)[0])
+    c.interruttore("Prova termometro muto", True)
+    ok, s = c.attendi(lambda: c.stato().get("g") == "muto", 20)
+    E.verifica("dopo 5 minuti senza dati (5 s) avviso «muto»", ok and 3.5 <= s <= 9, f"dopo {s:.1f} s")
+    E.verifica("…e caldaia spenta", caldaia(c, False, 2)[0])
+    contatto(c)
+    c.interruttore("Prova termometro muto", False)
+    ok, s = c.attendi(lambda: c.stato().get("g") == "" and c.stato().get("c") == 1, 5)
+    E.verifica("tornati i dati riparte da sola", ok, f"dopo {s:.1f} s")
+
+
+def fuori_scala(c: Centralina) -> None:
+    """Valori non credibili dal termometro."""
+    prepara(c, vel=60, temp=18)
+    E.verifica("caldaia accesa a 18 °C", caldaia(c, True)[0])
+    for v, testo in ((50, "50 °C"), (-10, "−10 °C"), (45.5, "45,5 °C"), (None, "nessun valore (NaN)")):
+        if v is None:
+            c.premi("Prova temperatura assente")
+        else:
+            c.imposta("Prova temperatura", v)
+        ok, _ = c.attendi(lambda: c.stato().get("g") == "scala" and c.stato().get("c") == 0, 4)
+        E.verifica(f"{testo} → avviso «fuori scala» e caldaia spenta", ok)
+        c.imposta("Prova temperatura", 18)
+        E.verifica("…tornato 18 °C riparte", c.attendi(lambda: c.stato().get("g") == "" and c.stato().get("c") == 1, 4)[0])
+    c.imposta("Prova temperatura", -4.9)
+    time.sleep(2)
+    E.verifica("−4,9 °C è ancora un valore credibile (limite −5…45)", c.stato().get("g") == "")
+
+
+def tempo_massimo(c: Centralina) -> None:
+    """Temperatura che non si raggiunge mai: blocco dopo il tempo massimo."""
+    prepara(c, vel=120, temp=15)
+    c.imposta("Tempo massimo acceso", 1)
+    E.verifica("caldaia accesa a 15 °C", caldaia(c, True)[0])
+    ok, s = c.attendi(lambda: c.stato().get("g") == "maxon", 60)
+    E.verifica("dopo 1 ora accesa (30 s a velocità 120) blocco «tempo massimo»", ok and 24 <= s <= 40, f"dopo {s:.0f} s")
+    E.verifica("…caldaia spenta", caldaia(c, False, 2)[0])
+    contatto(c)
+    time.sleep(8)
+    E.verifica("resta spenta e bloccata", c.stato().get("c") == 0 and c.stato().get("g") == "maxon")
+    c.modalita("Manuale")
+    E.verifica("scegliendo di nuovo la modalità si sblocca e riparte",
+               c.attendi(lambda: c.stato().get("g") == "" and c.stato().get("c") == 1, 4)[0])
+    c.imposta("Tempo massimo acceso", STANDARD["Tempo massimo acceso"])
+
+
+def vacanza(c: Centralina) -> None:
+    """Vacanza fino a una data e ora, poi Automatico; senza ora resta in vacanza."""
+    prepara(c, vel=60, ora="2026-12-07 10:00", temp=11, modo="Automatico")
+    c.fine_vacanza("2026-12-07 10:03:00")
+    c.modalita("Vacanza")
+    ok, _ = c.attendi(lambda: c.stato().get("m") == "vacanza" and c.stato().get("r") == 12.0 and c.stato().get("c") == 1, 4)
+    E.verifica("in vacanza tiene 12 °C (caldaia accesa a 11 °C)", ok)
+    ok, s = c.attendi(lambda: c.stato().get("m") == "auto", 12)
+    E.verifica("alle 10:03 torna in Automatico", ok and c.val("select/Modalità") == "Automatico", f"alle {c.orologio()[11:16]}")
+    E.verifica("…con il programma (Ridotta 18 °C)", c.attendi(lambda: c.stato().get("f") == "prog" and c.stato().get("r") == 18.0, 3)[0])
+    c.testo("Prova ora", "2026-12-07 10:00")
+    c.modalita("Vacanza")
+    c.attendi(lambda: c.stato().get("m") == "vacanza", 4)
+    c.interruttore("Prova senza ora", True)
+    time.sleep(6)
+    E.verifica("senza ora la vacanza continua (non si sa se è finita)", c.stato().get("m") == "vacanza")
+    c.interruttore("Prova senza ora", False)
+    E.verifica("tornata l'ora (ormai passate le 10:03) finisce", c.attendi(lambda: c.stato().get("m") == "auto", 4)[0])
+
+
+def senza_ora(c: Centralina) -> None:
+    """Riavvio senza Internet: temperatura di riserva al posto del programma."""
+    prepara(c, vel=60, ora="2026-12-07 10:00", temp=18, modo="Automatico")
+    E.verifica("con l'ora: programma", c.attendi(lambda: c.stato().get("f") == "prog" and c.stato().get("o") == 1, 4)[0])
+    c.interruttore("Prova senza ora", True)
+    ok, _ = c.attendi(lambda: c.stato().get("f") == "riserva" and c.stato().get("r") == 17.0 and c.stato().get("o") == 0, 4)
+    E.verifica("senza ora: temperatura di riserva 17 °C", ok)
+    c.imposta("Temporanea", 21)
+    E.verifica("− / + funzionano anche senza ora", c.attendi(lambda: c.stato().get("f") == "temp", 4)[0])
+    c.premi("Riprendi programma")
+    c.interruttore("Prova senza ora", False)
+    E.verifica("tornata l'ora: di nuovo il programma", c.attendi(lambda: c.stato().get("f") == "prog", 4)[0])
+
+
+def wifi(c: Centralina) -> None:
+    """Rete assente: la regolazione continua, poi la pagina si ricollega."""
+    prepara(c, vel=60, temp=20.5)
+    E.verifica("caldaia spenta a 20,5 °C", caldaia(c, False)[0])
+    uptime = c.uptime or 0
+    c.imposta("Prova rampa", -3)  # scende sotto 19,7 °C dopo ~16 s, a rete spenta
+    c.premi("Prova Wi-Fi spento")
+    ok, s = c.attendi(lambda: not c.collegato, 30)
+    E.verifica("la rete cade", ok, f"dopo {s:.0f} s")
+    ok, s = c.attendi(lambda: c.collegato, 240)
+    E.verifica("la rete torna e la pagina si ricollega da sola", ok, f"fuori rete per {s:.0f} s")
+    time.sleep(3)
+    E.verifica("intanto la caldaia si è accesa (la regolazione non dipende dalla rete)", c.stato().get("c") == 1,
+               f"temperatura {c.val('sensor/Temperatura')}")
+    c.attendi(lambda: c.uptime is not None, 12)
+    E.verifica("…senza riavviarsi", (c.uptime or 0) >= uptime, f"acceso da {c.uptime} s")
+    c.imposta("Prova rampa", 0)
+
+
+def riavvio(c: Centralina) -> None:
+    """Riavvio: impostazioni conservate, iniezioni azzerate, si riparte da relè aperto."""
+    prepara(c, vel=1, temp=18)
+    E.verifica("caldaia accesa prima del riavvio", caldaia(c, True)[0])
+    c.imposta("Giorno", 21)  # cambiata un attimo prima: deve sopravvivere al riavvio
+    time.sleep(1)
+    uptime = c.uptime or 0
+    c.premi("Prova riavvio")
+    ok, _ = c.attendi(lambda: not c.collegato, 30)
+    E.verifica("si riavvia", ok)
+    ok, s = c.attendi(lambda: c.collegato and "number/Prova velocità" in c.stati, 120)
+    E.verifica("torna raggiungibile", ok, f"dopo {s:.0f} s")
+    c.attendi(lambda: c.uptime is not None and "select/Modalità" in c.stati and "number/Giorno" in c.stati, 12)
+    E.verifica("ripartito da zero", c.uptime is not None and c.uptime < max(uptime, 120), f"acceso da {c.uptime} s")
+    E.verifica("modalità conservata (Manuale)", c.val("select/Modalità") == "Manuale")
+    E.verifica("impostazione cambiata appena prima conservata (Giorno 21 °C)", abs(c.numero("Giorno") - 21) < 1e-3,
+               f"Giorno {c.numero('Giorno')}")
+    oggi = time.strftime("%Y-%m-%d")
+    E.verifica("iniezioni di prova azzerate (velocità 1, ora vera)",
+               c.numero("Prova velocità") == 1 and c.orologio().startswith(oggi), c.orologio())
+    c.imposta("Giorno", STANDARD["Giorno"])
+
+
+SCENARI = {"isteresi": isteresi, "programma": programma, "temporanea": temporanea, "muto": muto,
+           "fuori_scala": fuori_scala, "tempo_massimo": tempo_massimo, "vacanza": vacanza,
+           "senza_ora": senza_ora, "wifi": wifi, "riavvio": riavvio}
+
+
+# ------------------------------------------------------------------ main
+def main() -> int:
+    global OPZ
+    a = argparse.ArgumentParser(description="Scenari sul banco di prova")
+    a.add_argument("url", nargs="?", default="http://127.0.0.1:8080")
+    a.add_argument("utente", nargs="?")
+    a.add_argument("--solo", help="scenari separati da virgola")
+    a.add_argument("--contatto", action="store_true", help="contatto del relè collegato a GPIO5")
+    a.add_argument("--senza-wifi", action="store_true", help="salta lo scenario della rete (2 minuti)")
+    a.add_argument("--elenco", action="store_true")
+    OPZ = a.parse_args()
+    if OPZ.elenco:
+        for n, f in SCENARI.items():
+            print(f"{n:14} {f.__doc__}")
+        return 0
+    nomi = OPZ.solo.split(",") if OPZ.solo else list(SCENARI)
+    if OPZ.senza_wifi and "wifi" in nomi:
+        nomi.remove("wifi")
+    sconosciuti = [n for n in nomi if n not in SCENARI]
+    if sconosciuti:
+        print("Scenari sconosciuti:", ", ".join(sconosciuti), "— vedi --elenco")
+        return 2
+
+    base = OPZ.url.rstrip("/")
+    opener = urllib.request.build_opener()
+    if OPZ.utente:
+        pm = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        pm.add_password(None, base, OPZ.utente, getpass.getpass(f"Password di {OPZ.utente}: "))
+        opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(pm))
+    if "127.0.0.1" not in base and "localhost" not in base:
+        if input("Il relè è SCOLLEGATO dalla caldaia? (si/no) ").strip().lower() not in ("si", "sì", "s"):
+            print("Scollegalo prima di fare le prove.")
+            return 2
+
+    c = Centralina(base, opener)
+    if not c.attendi(lambda: "text_sensor/Stato" in c.stati, 20)[0]:
+        print(f"Centralina non raggiungibile su {base}")
+        return 2
+    if not c.attendi(lambda: "number/Prova velocità" in c.stati, 3)[0]:
+        print("Non è il firmware di banco (mancano le entità «Prova …»): caricare firmware/banco.yaml\n"
+              "oppure avviare la finta centralina con --banco.")
+        return 2
+
+    # impostazioni da rimettere alla fine
+    salvate = {n: c.numero(n) for n in STANDARD}
+    modo0, prog0, vac0 = c.val("select/Modalità"), c.val("text/Programma"), c.val("datetime/Fine vacanza")
+    t0 = time.time()
+    try:
+        for n in nomi:
+            E.scenario = n
+            print(f"\n== {n}: {SCENARI[n].__doc__}", flush=True)
+            try:
+                n_viol = len(c.violazioni)
+                SCENARI[n](c)
+                nuove = c.violazioni[n_viol:]
+                E.verifica("in nessun istante caldaia accesa con avviso, in Spento o senza richiesta", not nuove,
+                           "; ".join(sorted(set(nuove))))
+            except Exception as e:  # uno scenario rotto non deve fermare gli altri
+                E.verifica("scenario eseguito senza errori", False, f"{type(e).__name__}: {e}")
+    finally:
+        print("\nRimetto le impostazioni di partenza…", flush=True)
+        c.premi("Prova fine")
+        c.interruttore("Prova termometro muto", False)
+        c.interruttore("Prova senza ora", False)
+        for n, v in salvate.items():
+            if v == v and abs(c.numero(n) - v) > 1e-3:
+                c.imposta(n, v)
+        if prog0 and c.val("text/Programma") != prog0:
+            c.testo("Programma", prog0)
+        if vac0:
+            c.fine_vacanza(vac0)
+        if modo0:
+            c.modalita(modo0)
+        c.fine = True
+
+    falliti = [r for r in E.righe if not r[2]]
+    print(f"\n{len(E.righe)} verifiche in {len(nomi)} scenari, {time.time() - t0:.0f} s: "
+          + ("TUTTE PASSATE" if not falliti else f"{len(falliti)} FALLITE"))
+    for s, d, _, dett in falliti:
+        print(f"  - [{s}] {d}{'  (' + dett + ')' if dett else ''}")
+    return 1 if falliti else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
