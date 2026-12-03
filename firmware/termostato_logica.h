@@ -1,0 +1,327 @@
+// Logica del cronotermostato, senza dipendenze da ESPHome: il firmware la include e
+// test/test_logica.cpp la prova sul PC.
+//
+// Regola prima di tutto: nel dubbio la caldaia resta SPENTA (termometro muto, valore fuori
+// scala, tempo massimo superato, modalità Spento).
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+namespace termo {
+
+constexpr int MAX_FASCE = 6;
+constexpr uint32_t TEMPORANEA_MS = 3600000UL;  // − / + in Automatico valgono 1 ora
+constexpr float T_MIN = -5.0f;                 // fuori da questo intervallo il dato non è credibile
+constexpr float T_MAX = 45.0f;
+
+enum class Modo : uint8_t { AUTOMATICO, MANUALE, SPENTO, VACANZA };
+enum class Fonte : uint8_t { NESSUNA, PROGRAMMA, TEMPORANEA, MANUALE, VACANZA, RISERVA };
+enum class Guasto : uint8_t { NESSUNO, MUTO, FUORI_SCALA, TEMPO_MASSIMO };
+
+// ---------------------------------------------------------------- programma settimanale
+// Testo: 7 giorni Lun→Dom separati da '|', ogni fascia "HHMM" + livello (G Giorno, R Ridotta,
+// N Notte). Prima fascia sempre 0000, orari crescenti, al massimo 6 fasce al giorno.
+struct Fascia {
+  uint16_t minuto;
+  char livello;
+};
+struct Giorno {
+  Fascia f[MAX_FASCE];
+  uint8_t n;
+};
+struct Programma {
+  Giorno g[7];
+};
+
+inline bool livello_valido(char c) { return c == 'G' || c == 'R' || c == 'N'; }
+
+// Legge il testo; se non è valido restituisce false e lascia `out` com'era.
+inline bool leggi_programma(const std::string &s, Programma &out) {
+  Programma p{};
+  size_t i = 0;
+  for (int d = 0; d < 7; d++) {
+    Giorno &g = p.g[d];
+    g.n = 0;
+    while (i < s.size() && s[i] != '|') {
+      if (i + 5 > s.size() || g.n >= MAX_FASCE) return false;
+      for (int k = 0; k < 4; k++)
+        if (s[i + k] < '0' || s[i + k] > '9') return false;
+      int h = (s[i] - '0') * 10 + (s[i + 1] - '0');
+      int m = (s[i + 2] - '0') * 10 + (s[i + 3] - '0');
+      char l = s[i + 4];
+      if (h > 23 || m > 59 || !livello_valido(l)) return false;
+      uint16_t mm = static_cast<uint16_t>(h * 60 + m);
+      if (g.n == 0 ? mm != 0 : mm <= g.f[g.n - 1].minuto) return false;
+      g.f[g.n++] = {mm, l};
+      i += 5;
+    }
+    if (g.n == 0) return false;
+    if (d < 6) {
+      if (i >= s.size() || s[i] != '|') return false;
+      i++;
+    }
+  }
+  if (i != s.size()) return false;
+  out = p;
+  return true;
+}
+
+inline std::string scrivi_programma(const Programma &p) {
+  std::string s;
+  char b[8];
+  for (int d = 0; d < 7; d++) {
+    if (d) s += '|';
+    for (int k = 0; k < p.g[d].n; k++) {
+      std::snprintf(b, sizeof b, "%02d%02d%c", p.g[d].f[k].minuto / 60, p.g[d].f[k].minuto % 60, p.g[d].f[k].livello);
+      s += b;
+    }
+  }
+  return s;
+}
+
+constexpr const char *PROGRAMMA_PREDEFINITO =
+    "0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|"
+    "0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0800G2300N|0000N0800G2230N";
+
+inline Programma programma_predefinito() {
+  Programma p{};
+  leggi_programma(PROGRAMMA_PREDEFINITO, p);
+  return p;
+}
+
+// giorno: 0 = lunedì … 6 = domenica; minuto: 0 … 1439
+inline char livello_a(const Programma &p, int giorno, int minuto) {
+  const Giorno &g = p.g[giorno];
+  char l = g.f[0].livello;
+  for (int k = 0; k < g.n; k++)
+    if (g.f[k].minuto <= minuto) l = g.f[k].livello;
+  return l;
+}
+
+// ---------------------------------------------------------------- regolazione
+struct Impostazioni {
+  float giorno = 20.5f, ridotta = 18.0f, notte = 17.0f;  // temperature dei livelli
+  float isteresi = 0.3f;     // si accende sotto (richiesta − isteresi), si spegne a richiesta
+  float max_acceso_h = 4.0f; // 0 = nessun limite
+  float muto_min = 5.0f;     // minuti senza dati → termometro muto
+  float riserva = 17.0f;     // Automatico senza ora
+  float manuale = 20.0f;
+  float vacanza = 12.0f;
+
+  float livello(char l) const { return l == 'G' ? giorno : l == 'R' ? ridotta : notte; }
+};
+
+struct Ingressi {
+  uint32_t ora_ms = 0;  // millis(): basta anche senza orologio
+  bool orologio = false;
+  int giorno = 0;       // 0 = lunedì
+  int minuto = 0;       // minuto del giorno
+  int64_t epoch = 0;    // secondi, solo se orologio valido
+  bool lettura = false; // almeno un dato dal termometro dall'avvio
+  float temperatura = NAN;
+  uint32_t lettura_ms = 0;  // millis() dell'ultimo dato
+};
+
+struct Uscita {
+  bool rele = false;
+  float richiesta = NAN;  // NAN = nessuna (Spento)
+  Fonte fonte = Fonte::NESSUNA;
+  char livello = 0;       // solo con Fonte::PROGRAMMA
+  Guasto guasto = Guasto::NESSUNO;
+  uint32_t temporanea_resta_s = 0;
+};
+
+class Termostato {
+ public:
+  Impostazioni imp;
+  Programma prog = programma_predefinito();
+
+  Modo modo() const { return modo_; }
+  int64_t fine_vacanza() const { return vac_fine_; }
+  bool bloccato() const { return blocco_; }
+  bool temporanea_attiva() const { return tmp_; }
+
+  // Ogni scelta di modalità annulla la temporanea e sblocca il tempo massimo.
+  void imposta_modo(Modo m) {
+    modo_ = m;
+    tmp_ = false;
+    blocco_ = false;
+  }
+  void imposta_fine_vacanza(int64_t epoch) { vac_fine_ = epoch; }
+
+  // Solo in Automatico: vale 1 ora da adesso (ogni nuova chiamata fa ripartire l'ora).
+  void temporanea(float t, uint32_t ora_ms) {
+    if (modo_ != Modo::AUTOMATICO) return;
+    tmp_ = true;
+    tmp_t_ = t;
+    tmp_da_ = ora_ms;
+  }
+  void annulla_temporanea() { tmp_ = false; }
+
+  // Da chiamare a intervalli regolari (es. ogni 10 s) e a ogni nuovo dato.
+  Uscita passo(const Ingressi &in) {
+    Uscita u;
+
+    // 1. il dato del termometro è affidabile?
+    uint32_t muto_ms = static_cast<uint32_t>(imp.muto_min * 60000.0f);
+    if (!in.lettura || static_cast<uint32_t>(in.ora_ms - in.lettura_ms) > muto_ms)
+      u.guasto = Guasto::MUTO;
+    else if (std::isnan(in.temperatura) || in.temperatura < T_MIN || in.temperatura > T_MAX)
+      u.guasto = Guasto::FUORI_SCALA;
+
+    // 2. scadenze
+    if (tmp_ && static_cast<uint32_t>(in.ora_ms - tmp_da_) >= TEMPORANEA_MS) tmp_ = false;
+    if (modo_ == Modo::VACANZA && in.orologio && in.epoch >= vac_fine_) modo_ = Modo::AUTOMATICO;
+
+    // 3. temperatura richiesta
+    switch (modo_) {
+      case Modo::SPENTO:
+        break;
+      case Modo::VACANZA:
+        u.richiesta = imp.vacanza, u.fonte = Fonte::VACANZA;
+        break;
+      case Modo::MANUALE:
+        u.richiesta = imp.manuale, u.fonte = Fonte::MANUALE;
+        break;
+      case Modo::AUTOMATICO:
+        if (tmp_)
+          u.richiesta = tmp_t_, u.fonte = Fonte::TEMPORANEA;
+        else if (!in.orologio)
+          u.richiesta = imp.riserva, u.fonte = Fonte::RISERVA;
+        else {
+          u.livello = livello_a(prog, in.giorno, in.minuto);
+          u.richiesta = imp.livello(u.livello);
+          u.fonte = Fonte::PROGRAMMA;
+        }
+        break;
+    }
+
+    // 4. relè con isteresi; ogni dubbio → spento
+    bool vuole = rele_;
+    if (u.guasto != Guasto::NESSUNO || std::isnan(u.richiesta)) {
+      vuole = false;
+    } else if (blocco_) {
+      vuole = false;
+      u.guasto = Guasto::TEMPO_MASSIMO;
+    } else if (rele_) {
+      if (in.temperatura >= u.richiesta) vuole = false;
+    } else if (in.temperatura < u.richiesta - imp.isteresi) {
+      vuole = true;
+    }
+
+    // 5. tempo massimo di accensione continua
+    if (vuole) {
+      if (!rele_) {
+        acceso_da_ = in.ora_ms;
+      } else if (imp.max_acceso_h > 0 &&
+                 static_cast<uint32_t>(in.ora_ms - acceso_da_) >= static_cast<uint32_t>(imp.max_acceso_h * 3600000.0f)) {
+        vuole = false;
+        blocco_ = true;
+        u.guasto = Guasto::TEMPO_MASSIMO;
+      }
+    }
+
+    rele_ = vuole;
+    u.rele = vuole;
+    if (tmp_) u.temporanea_resta_s = (TEMPORANEA_MS - static_cast<uint32_t>(in.ora_ms - tmp_da_)) / 1000;
+    return u;
+  }
+
+ private:
+  Modo modo_ = Modo::AUTOMATICO;
+  int64_t vac_fine_ = 0;
+  bool tmp_ = false;
+  float tmp_t_ = 20.0f;
+  uint32_t tmp_da_ = 0;
+  bool rele_ = false;
+  uint32_t acceso_da_ = 0;
+  bool blocco_ = false;
+};
+
+// ---------------------------------------------------------------- testi per la pagina
+inline const char *nome_modo(Modo m) {
+  switch (m) {
+    case Modo::MANUALE: return "manuale";
+    case Modo::SPENTO: return "spento";
+    case Modo::VACANZA: return "vacanza";
+    default: return "auto";
+  }
+}
+inline const char *nome_fonte(Fonte f) {
+  static const char *n[] = {"", "prog", "temp", "manuale", "vacanza", "riserva"};
+  return n[static_cast<int>(f)];
+}
+inline const char *nome_guasto(Guasto g) {
+  static const char *n[] = {"", "muto", "scala", "maxon"};
+  return n[static_cast<int>(g)];
+}
+
+// Stato compatto per la pagina, es. {"m":"auto","f":"prog","l":"G","r":20.5,"g":"","c":1,"tr":0}
+inline std::string stato_json(const Termostato &t, const Uscita &u) {
+  char r[12] = "null";
+  if (!std::isnan(u.richiesta)) std::snprintf(r, sizeof r, "%.1f", u.richiesta);
+  char b[160];
+  std::snprintf(b, sizeof b, "{\"m\":\"%s\",\"f\":\"%s\",\"l\":\"%s\",\"r\":%s,\"g\":\"%s\",\"c\":%d,\"tr\":%u}",
+                nome_modo(t.modo()), nome_fonte(u.fonte), u.livello ? std::string(1, u.livello).c_str() : "", r,
+                nome_guasto(u.guasto), u.rele ? 1 : 0, static_cast<unsigned>(u.temporanea_resta_s));
+  return b;
+}
+
+// ---------------------------------------------------------------- storico per il grafico
+// 288 punti (24 h a 5 minuti) in RAM. Testo: "300;<epoch ultimo punto o 0>;" + 4 caratteri a punto:
+// 2 per la temperatura, 2 per richiesta e caldaia, in base64url (A–Z a–z 0–9 - _).
+// Temperatura: round(t·10)+100, 4095 = nessun dato. Richiesta: (round(r·10)+100)·2 + caldaia,
+// con 2047 al posto della richiesta se Spento.
+class Storico {
+ public:
+  static constexpr int N = 288;
+  static constexpr uint32_t PASSO_S = 300;
+
+  void aggiungi(float t, float richiesta, bool caldaia, int64_t epoch) {
+    t_[testa_] = cod_t(t);
+    s_[testa_] = static_cast<uint16_t>(cod_r(richiesta) * 2 + (caldaia ? 1 : 0));
+    testa_ = (testa_ + 1) % N;
+    if (n_ < N) n_++;
+    epoch_ = epoch;
+  }
+  int punti() const { return n_; }
+
+  std::string testo() const {
+    std::string s;
+    s.reserve(24 + n_ * 4);
+    char h[32];
+    std::snprintf(h, sizeof h, "%u;%lld;", static_cast<unsigned>(PASSO_S), static_cast<long long>(epoch_));
+    s += h;
+    for (int k = 0; k < n_; k++) {
+      int i = (testa_ - n_ + k + N) % N;
+      metti(s, t_[i]);
+      metti(s, s_[i]);
+    }
+    return s;
+  }
+
+  static uint16_t cod_t(float t) {
+    if (std::isnan(t) || t < -10.0f || t > 50.0f) return 4095;
+    return static_cast<uint16_t>(std::lround(t * 10.0f) + 100);
+  }
+  static uint16_t cod_r(float r) {
+    if (std::isnan(r) || r < -10.0f || r > 50.0f) return 2047;
+    return static_cast<uint16_t>(std::lround(r * 10.0f) + 100);
+  }
+
+ private:
+  static void metti(std::string &s, uint16_t v) {
+    static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    s += A[(v >> 6) & 63];
+    s += A[v & 63];
+  }
+  uint16_t t_[N] = {};
+  uint16_t s_[N] = {};
+  int n_ = 0, testa_ = 0;
+  int64_t epoch_ = 0;
+};
+
+}  // namespace termo

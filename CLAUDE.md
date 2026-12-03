@@ -47,7 +47,7 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 - Programma settimanale giorno per giorno (vedi «Interfaccia»),
   modalità automatico / manuale / spento, vacanza; impostazioni salvate (`restore_value`).
 - **Sicurezze (prima regola)**:
-  - termometro muto per N minuti (es. 5) o valore fuori scala → relè aperto;
+  - termometro muto per N minuti (es. 5) o valore fuori scala (fuori da −5…45 °C) → relè aperto;
   - relè `restore_mode: ALWAYS_OFF` all'avvio; contatto NO (guasto = caldaia spenta);
   - tempo massimo acceso opzionale (es. 4 h); watchdog.
 - **Funziona senza Wi-Fi**: `reboot_timeout: 0s` sotto `wifi` e `api` (o niente `api`);
@@ -75,6 +75,43 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   (tratteggio a gradini) e fasce con caldaia accesa; minima, massima, media, tempo acceso.
   Storico in RAM della centralina, un punto ogni 5 min (288 punti), perso al riavvio;
   da esporre con un `text_sensor` a codifica compatta (da definire nella fase 2).
+
+## Firmware (3/12/2026, compilato senza hardware)
+
+- `firmware/termostato.yaml` (ESPHome 2026.11, ESP-IDF, `esp32-c3-devkitm-1`) + `firmware/termostato_logica.h`:
+  tutta la logica (programma, temporanea, vacanza, isteresi, sicurezze, stato, storico) è nel `.h`,
+  senza dipendenze da ESPHome, provata da `test/test_logica.cpp` (77 verifiche). Lo YAML collega solo
+  sensori, relè ed entità. Ogni modifica alla logica passa prima dalle prove.
+- Oggetti della logica (`g_logica`, `g_storico`, `g_ultima`, `modo_da_testo`) in `firmware/termostato_globali.h`,
+  non in `globals:`: ESPHome dichiara i globals prima di includere i nostri file.
+- Compilato il 3/12/2026: RAM 43,7 %, flash 72,5 % della partizione (1,8 MB), nessun avviso sul nostro codice.
+- Regolazione ogni 10 s e a ogni dato del termometro; storico ogni 300 s.
+- Relè `internal: true` (mai comandabile dalla pagina), `restore_mode: ALWAYS_OFF`.
+- Tempo massimo: spegne e **blocca** finché si sceglie di nuovo una modalità (qualsiasi, anche la stessa).
+- Vacanza senza ora valida: resta in vacanza. Temporanea misurata con `millis()` (vale anche senza ora).
+- Pagina: `web_server` v3, `css_url`/`js_url` vuoti + `css_include`/`js_include` → solo la nostra pagina,
+  nessuno script esterno; ESPHome aggiunge un `<esp-app>` vuoto che `termostato.js` rimuove.
+  Accesso con autenticazione `digest`. Niente `api` (Home Assistant), niente captive portal.
+- Entità per la pagina (nomi = quelli dello YAML): select **Modalità** (Automatico/Manuale/Spento/Vacanza);
+  text **Programma**; datetime **Fine vacanza**; number **Temporanea** (non salvato), **Giorno**,
+  **Ridotta**, **Notte**, **Manuale**, **Temperatura vacanza**, **Differenziale**, **Tempo massimo acceso**,
+  **Termometro muto dopo**, **Temperatura senza ora**; button **Riprendi programma**;
+  text_sensor **Stato** e **Storico**; sensori Temperatura, Umidità, Batteria termometro,
+  Segnale termometro, Segnale Wi-Fi, In funzione da, Memoria libera, Caldaia accesa oggi (s);
+  binary_sensor Caldaia accesa; Indirizzo IP, Rete Wi-Fi, Versione.
+- **Stato** (JSON): `{"m":"auto|manuale|spento|vacanza","f":"prog|temp|manuale|vacanza|riserva|","l":"G|R|N|",
+  "r":20.5|null,"g":"|muto|scala|maxon","c":0|1,"tr":<secondi rimasti della temporanea>}`.
+- **Storico**: `300;<epoch ultimo punto o 0>;` + 4 caratteri base64url per punto (vedi `Storico` nel `.h`).
+- Prossimo passo software: in `termostato.js` il collegamento a ESPHome (eventi `/events` + chiamate REST)
+  al posto di `simulazione.js`, provato con una finta centralina in Python.
+
+## Strumenti (tutto dentro la cartella del progetto)
+
+- `.\strumenti.ps1 installa | prove | config | compila | carica | log` — vedi il file.
+  `.venv\` (ESPHome + compilatore Zig, ~0,5 GB) e `.tools\` (ESP-IDF, cache, ~3 GB) sono ignorati da git.
+- Senza `strumenti.ps1` ESPHome mette ESP-IDF in `AppData\Local\esphome`: usare sempre lo script
+  (imposta `ESPHOME_ESP_IDF_PREFIX` ecc.). ESP-IDF non compila da Git Bash (MSYS): usare PowerShell.
+- `firmware/secrets.yaml` (ignorato da git) va creato da `secrets.yaml.example`.
 
 ## Passi
 

@@ -29,16 +29,34 @@ python -m http.server 8123
 
 poi `http://localhost:8123/anteprima.html` (dal telefono: l'indirizzo IP del PC al posto di `localhost`).
 
+## Firmware e prove
+
+Tutti gli strumenti (ESPHome, compilatore) si installano **dentro la cartella del progetto** con
+`strumenti.ps1` (Windows, PowerShell; serve solo Python 3):
+
+```
+.\strumenti.ps1 installa    # una volta sola
+.\strumenti.ps1 prove       # prove automatiche della logica e delle sicurezze
+.\strumenti.ps1 compila     # compila il firmware
+.\strumenti.ps1 carica      # compila e carica sulla centralina
+```
+
+Se Windows non permette di eseguire lo script: `powershell -ExecutionPolicy Bypass -File .\strumenti.ps1 prove`.
+
+Prima di compilare copia `firmware/secrets.yaml.example` in `firmware/secrets.yaml` e riempilo
+(Wi-Fi, password della pagina, MAC del termometro). `secrets.yaml` non va mai nel repository.
+
 ## File
 
 | Percorso | Cosa contiene |
 |---|---|
-| `web/termostato.css`, `web/termostato.js` | la pagina che andrà nel firmware |
+| `firmware/termostato.yaml` | firmware ESPHome: sensori, relè, impostazioni, pagina |
+| `firmware/termostato_logica.h` | logica e sicurezze, indipendenti da ESPHome |
+| `test/test_logica.cpp` | prove della logica sul PC |
+| `web/termostato.css`, `web/termostato.js` | la pagina, inclusa nel firmware |
 | `web/simulazione.js`, `web/anteprima.html` | solo per la prova con dati finti |
+| `strumenti.ps1` | installazione, prove, compilazione, caricamento |
 | `CLAUDE.md` | decisioni di progetto, collegamenti, requisiti |
-
-Il firmware ESPHome arriverà quando sarà pronto l'hardware. Le password (Wi-Fi, Telegram, pagina)
-stanno in `secrets.yaml`, che non è nel repository.
 
 **Attenzione:** collegare solo a un ingresso termostato a bassa tensione; se sui fili della caldaia ci
 sono 230 V serve un tecnico.

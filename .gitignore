@@ -1,6 +1,12 @@
 # Segreti: mai nel repository
 secrets.yaml
 
+# Strumenti installati nella cartella del progetto (Python, ESPHome, PlatformIO, compilatore)
+.venv/
+.tools/
+test/*.exe
+test/*.pdb
+
 # File generati da ESPHome
 .esphome/
 **/.pioenvs/

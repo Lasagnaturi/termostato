@@ -1,0 +1,383 @@
+# Cronotermostato: firmware ESPHome per ESP32-C3 SuperMini.
+#   - logica e sicurezze in termostato_logica.h (provate sul PC: test/test_logica.cpp)
+#   - pagina in ../web (sostituisce quella standard di ESPHome)
+#   - segreti in secrets.yaml (copiare secrets.yaml.example)
+# Regola prima di tutto: nel dubbio la caldaia resta spenta.
+
+esphome:
+  name: termostato
+  friendly_name: Termostato
+  includes:
+    - termostato_logica.h
+    - termostato_globali.h
+  on_boot:
+    priority: -100  # dopo il ripristino delle impostazioni salvate
+    then:
+      - lambda: |-
+          termo::Programma p;
+          if (termo::leggi_programma(id(programma).state, p)) g_logica.prog = p;
+          g_logica.imposta_fine_vacanza(id(fine_vacanza).state_as_esptime().timestamp);
+          g_logica.imposta_modo(modo_da_testo(id(modalita).current_option()));
+      - script.execute: regola
+
+esp32:
+  board: esp32-c3-devkitm-1
+  variant: esp32c3
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  output_power: 8.5dB  # la SuperMini trasmette male a piena potenza
+  reboot_timeout: 0s   # senza Wi-Fi continua a regolare, non si riavvia
+  ap:                  # rete di riserva con la stessa pagina su 192.168.4.1
+    ssid: Termostato
+    password: !secret ap_password
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+web_server:
+  port: 80
+  version: 3
+  auth:
+    type: digest  # la password non viaggia in chiaro
+    username: !secret web_username
+    password: !secret web_password
+  # Solo la nostra pagina, dentro il firmware: nessuno script da Internet (vale anche su 192.168.4.1)
+  css_url: ""
+  js_url: ""
+  css_include: ../web/termostato.css
+  js_include: ../web/termostato.js
+
+time:
+  - platform: sntp
+    id: ora
+    timezone: Europe/Rome
+    on_time:
+      - seconds: 0
+        minutes: 0
+        hours: 0
+        then:
+          - lambda: |-
+              id(acceso_oggi_s) = 0;
+              id(acceso_oggi).publish_state(0);
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false  # il termometro PVVX trasmette da solo: basta ascoltare
+
+# ------------------------------------------------------------------ stato interno
+globals:
+  # (logica, storico e ultimo risultato: vedi termostato_globali.h)
+  - id: lettura_ok
+    type: bool
+    initial_value: "false"
+  - id: lettura_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: acceso_oggi_s
+    type: uint32_t
+    initial_value: "0"
+
+script:
+  - id: regola
+    mode: single
+    then:
+      - lambda: |-
+          auto adesso = id(ora).now();
+          termo::Ingressi in;
+          in.ora_ms = millis();
+          in.orologio = adesso.is_valid();
+          if (in.orologio) {
+            in.giorno = (adesso.day_of_week + 5) % 7;  // ESPHome: 1 = domenica → 0 = lunedì
+            in.minuto = adesso.hour * 60 + adesso.minute;
+            in.epoch = adesso.timestamp;
+          }
+          in.lettura = id(lettura_ok);
+          in.temperatura = id(temperatura).state;
+          in.lettura_ms = id(lettura_ms);
+
+          auto prima = g_logica.modo();
+          auto u = g_logica.passo(in);
+          g_ultima = u;
+
+          if (u.rele != id(rele).state) {
+            if (u.rele) id(rele).turn_on(); else id(rele).turn_off();
+          }
+          id(caldaia).publish_state(u.rele);
+          if (g_logica.modo() != prima) {  // vacanza finita → Automatico (anche in memoria)
+            auto c = id(modalita).make_call();
+            c.set_option("Automatico");
+            c.perform();
+          }
+          auto s = termo::stato_json(g_logica, u);
+          if (s != id(stato).state) id(stato).publish_state(s);
+
+interval:
+  - interval: 10s
+    then:
+      - script.execute: regola
+  - interval: 300s  # un punto del grafico ogni 5 minuti
+    then:
+      - lambda: |-
+          bool buona = g_ultima.guasto != termo::Guasto::MUTO && g_ultima.guasto != termo::Guasto::FUORI_SCALA;
+          auto adesso = id(ora).now();
+          g_storico.aggiungi(buona ? id(temperatura).state : NAN, g_ultima.richiesta, g_ultima.rele,
+                                   adesso.is_valid() ? (int64_t) adesso.timestamp : 0);
+          id(storico).publish_state(g_storico.testo());
+          if (g_ultima.rele) id(acceso_oggi_s) += 300;
+          id(acceso_oggi).publish_state(id(acceso_oggi_s));
+
+# ------------------------------------------------------------------ uscite
+switch:
+  - platform: gpio
+    id: rele
+    pin: GPIO4               # IN del modulo relè (ponticello su H)
+    restore_mode: ALWAYS_OFF  # all'avvio caldaia spenta
+    internal: true           # comandato solo dalla logica, mai direttamente dalla pagina
+
+binary_sensor:
+  - platform: template
+    id: caldaia
+    name: Caldaia accesa
+
+# ------------------------------------------------------------------ termometro e diagnosi
+sensor:
+  - platform: pvvx_mithermometer
+    mac_address: !secret termometro_mac
+    temperature:
+      id: temperatura
+      name: Temperatura
+      on_value:
+        - lambda: |-
+            id(lettura_ok) = true;
+            id(lettura_ms) = millis();
+        - script.execute: regola
+    humidity:
+      name: Umidità
+    battery_level:
+      name: Batteria termometro
+    signal_strength:
+      name: Segnale termometro
+
+  - platform: wifi_signal
+    name: Segnale Wi-Fi
+    update_interval: 60s
+  - platform: uptime
+    name: In funzione da
+    update_interval: 60s
+  - platform: template
+    name: Memoria libera
+    unit_of_measurement: B
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return esp_get_free_heap_size();
+  - platform: template
+    id: acceso_oggi
+    name: Caldaia accesa oggi
+    unit_of_measurement: s
+    accuracy_decimals: 0
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    id: stato
+    name: Stato
+    update_interval: never
+  - platform: template
+    id: storico
+    name: Storico
+    update_interval: never
+  - platform: wifi_info
+    ip_address:
+      name: Indirizzo IP
+    ssid:
+      name: Rete Wi-Fi
+  - platform: version
+    name: Versione
+    hide_timestamp: true
+
+# ------------------------------------------------------------------ comandi e impostazioni (salvate)
+select:
+  - platform: template
+    id: modalita
+    name: Modalità
+    options: [Automatico, Manuale, Spento, Vacanza]
+    initial_option: Automatico
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: g_logica.imposta_modo(modo_da_testo(x));
+      - script.execute: regola
+
+text:
+  - platform: template
+    id: programma
+    name: Programma
+    mode: text
+    max_length: 255
+    # uguale a termo::PROGRAMMA_PREDEFINITO
+    initial_value: "0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0800G2300N|0000N0800G2230N"
+    restore_value: true
+    optimistic: false
+    set_action:
+      - lambda: |-
+          termo::Programma p;
+          if (termo::leggi_programma(x, p)) {
+            g_logica.prog = p;
+            id(programma).publish_state(x);
+          } else {
+            ESP_LOGW("termostato", "Programma non valido, ignorato: %s", x.c_str());
+            id(programma).publish_state(id(programma).state);
+          }
+      - script.execute: regola
+
+datetime:
+  - platform: template
+    id: fine_vacanza
+    name: Fine vacanza
+    type: datetime
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: g_logica.imposta_fine_vacanza(id(fine_vacanza).state_as_esptime().timestamp);
+      - script.execute: regola
+
+button:
+  - platform: template
+    name: Riprendi programma
+    on_press:
+      - lambda: g_logica.annulla_temporanea();
+      - script.execute: regola
+
+number:
+  # In Automatico: temperatura per 1 ora (non salvata)
+  - platform: template
+    id: temporanea
+    name: Temporanea
+    min_value: 5
+    max_value: 30
+    step: 0.5
+    optimistic: false
+    lambda: |-
+      return g_logica.temporanea_attiva() ? g_ultima.richiesta : NAN;
+    update_interval: 10s
+    set_action:
+      - lambda: g_logica.temporanea(x, millis());
+      - script.execute: regola
+      - component.update: temporanea
+
+  - platform: template
+    name: Giorno
+    min_value: 5
+    max_value: 30
+    step: 0.5
+    initial_value: 20.5
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: °C
+    on_value:
+      - lambda: g_logica.imp.giorno = x;
+      - script.execute: regola
+  - platform: template
+    name: Ridotta
+    min_value: 5
+    max_value: 30
+    step: 0.5
+    initial_value: 18
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: °C
+    on_value:
+      - lambda: g_logica.imp.ridotta = x;
+      - script.execute: regola
+  - platform: template
+    name: Notte
+    min_value: 5
+    max_value: 30
+    step: 0.5
+    initial_value: 17
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: °C
+    on_value:
+      - lambda: g_logica.imp.notte = x;
+      - script.execute: regola
+  - platform: template
+    name: Manuale
+    min_value: 5
+    max_value: 30
+    step: 0.5
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: °C
+    on_value:
+      - lambda: g_logica.imp.manuale = x;
+      - script.execute: regola
+  - platform: template
+    name: Temperatura vacanza
+    min_value: 5
+    max_value: 20
+    step: 0.5
+    initial_value: 12
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: °C
+    on_value:
+      - lambda: g_logica.imp.vacanza = x;
+      - script.execute: regola
+  - platform: template
+    name: Differenziale
+    min_value: 0.1
+    max_value: 1
+    step: 0.1
+    initial_value: 0.3
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: °C
+    on_value:
+      - lambda: g_logica.imp.isteresi = x;
+      - script.execute: regola
+  - platform: template
+    name: Tempo massimo acceso
+    min_value: 0
+    max_value: 8
+    step: 1
+    initial_value: 4
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: h
+    on_value:
+      - lambda: g_logica.imp.max_acceso_h = x;
+      - script.execute: regola
+  - platform: template
+    name: Termometro muto dopo
+    min_value: 2
+    max_value: 30
+    step: 1
+    initial_value: 5
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: min
+    on_value:
+      - lambda: g_logica.imp.muto_min = x;
+      - script.execute: regola
+  - platform: template
+    name: Temperatura senza ora
+    min_value: 5
+    max_value: 25
+    step: 0.5
+    initial_value: 17
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: °C
+    on_value:
+      - lambda: g_logica.imp.riserva = x;
+      - script.execute: regola
