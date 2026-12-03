@@ -1,0 +1,211 @@
+// Prova di resistenza della logica: mesi simulati a passi di 10 s con eventi casuali (termometro che
+// tace, valori assurdi, ora che manca, cambi di modalità e impostazioni, temporanee, vacanze, millis()
+// che riparte da zero) e, a OGNI passo, controllo delle regole di sicurezza. Poi programmi casuali
+// dati in pasto al lettore. Seme fisso: i risultati sono ripetibili.
+//
+//   .\strumenti.ps1 stress
+#include "../firmware/termostato_logica.h"
+
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+
+using namespace termo;
+
+static long g_errori = 0;
+static void errore(long passo, const char *cosa) {
+  if (g_errori++ < 20) std::printf("  ERRORE al passo %ld: %s\n", passo, cosa);
+}
+#define REGOLA(cond, cosa) \
+  do {                     \
+    if (!(cond)) errore(passo, cosa); \
+  } while (0)
+
+static std::mt19937 rng(20261203);
+static double caso() { return std::uniform_real_distribution<double>(0, 1)(rng); }
+static int intero(int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); }
+static float passi(float a, float b, float p) { return a + p * intero(0, static_cast<int>((b - a) / p + 0.5f)); }
+
+static std::string programma_casuale() {
+  std::string s;
+  for (int d = 0; d < 7; d++) {
+    if (d) s += '|';
+    int n = intero(1, MAX_FASCE), m = 0;
+    for (int k = 0; k < n && m < 1440; k++) {
+      char b[8];
+      std::snprintf(b, sizeof b, "%02d%02d%c", m / 60, m % 60, "GRN"[intero(0, 2)]);
+      s += b;
+      m += 15 * intero(1, 30);
+    }
+  }
+  return s;
+}
+
+// ------------------------------------------------------------------ regolazione
+static void stress_regolazione(long giorni) {
+  Termostato t;
+  const uint32_t PASSO_MS = 10000;
+  const long N = giorni * 8640;
+  uint32_t ms = 0xFFFFFFFFu - 3u * 86400000u;  // millis() riparte da zero dopo 3 giorni simulati
+  int64_t epoch = 1795996800;                  // lunedì 30/11/2026 00:00 UTC
+  double casa = 18.0;                          // temperatura vera della casa
+  bool lettura = false;
+  float letta = NAN;
+  uint32_t letta_ms = 0;
+  long silenzio = 0, senza_ora = 0;            // passi rimanenti di termometro muto / ora mancante
+  bool rele_prima = false;
+  uint32_t acceso_da = 0;
+  long accensioni = 0, blocchi = 0, muti = 0, scale = 0, passi_accesi = 0;
+  Storico st;
+
+  for (long passo = 0; passo < N; passo++) {
+    ms += PASSO_MS;
+    epoch += PASSO_MS / 1000;
+
+    // --- la casa: si scalda con la caldaia, si raffredda verso 5 °C
+    casa += rele_prima ? 0.004 : -(casa - 5.0) * 0.00004;
+
+    // --- eventi casuali
+    if (silenzio > 0) silenzio--;
+    else if (caso() < 0.0005) silenzio = intero(1, 300);       // fino a 50 minuti senza dati
+    if (silenzio == 0 && passo % 3 == 0) {                     // un dato ogni ~30 s
+      lettura = true;
+      letta_ms = ms;
+      double r = caso();
+      letta = r < 0.0004 ? NAN : r < 0.0008 ? -40.0f : r < 0.0012 ? 99.9f : r < 0.0014 ? 45.1f
+            : static_cast<float>(casa + (caso() - 0.5) * 0.1);
+    }
+    if (senza_ora > 0) senza_ora--;
+    else if (caso() < 0.0002) senza_ora = intero(1, 2000);
+
+    double e = caso();
+    if (e < 0.0003) t.imposta_modo(static_cast<Modo>(intero(0, 3)));
+    else if (e < 0.0006) t.temporanea(passi(5, 30, 0.5f), ms);
+    else if (e < 0.0007) t.annulla_temporanea();
+    else if (e < 0.0008) t.imposta_fine_vacanza(epoch + intero(-3600, 7 * 86400));
+    else if (e < 0.0010) {
+      switch (intero(0, 8)) {
+        case 0: t.imp.giorno = passi(5, 30, 0.5f); break;
+        case 1: t.imp.ridotta = passi(5, 30, 0.5f); break;
+        case 2: t.imp.notte = passi(5, 30, 0.5f); break;
+        case 3: t.imp.manuale = passi(5, 30, 0.5f); break;
+        case 4: t.imp.vacanza = passi(5, 20, 0.5f); break;
+        case 5: t.imp.isteresi = passi(0.1f, 1, 0.1f); break;
+        case 6: t.imp.max_acceso_h = passi(0, 8, 1); break;
+        case 7: t.imp.muto_min = passi(2, 30, 1); break;
+        default: t.imp.riserva = passi(5, 25, 0.5f); break;
+      }
+    } else if (e < 0.0011) {
+      Programma p;
+      if (leggi_programma(programma_casuale(), p)) t.prog = p;
+    }
+
+    // --- un passo della logica, come nel firmware
+    Ingressi in;
+    in.ora_ms = ms;
+    in.orologio = senza_ora == 0;
+    if (in.orologio) {
+      in.epoch = epoch;
+      in.giorno = static_cast<int>((epoch / 86400 + 3) % 7);  // 1/1/1970 era giovedì
+      in.minuto = static_cast<int>(epoch % 86400 / 60);
+    }
+    in.lettura = lettura;
+    in.temperatura = letta;
+    in.lettura_ms = letta_ms;
+    Modo modo_prima = t.modo();
+    bool bloccato_prima = t.bloccato();
+    Uscita u = t.passo(in);
+
+    // --- regole di sicurezza
+    uint32_t eta = ms - letta_ms;
+    bool dato_vecchio = !lettura || eta > static_cast<uint32_t>(t.imp.muto_min * 60000.0f);
+    bool dato_assurdo = std::isnan(letta) || letta < T_MIN || letta > T_MAX;
+    REGOLA(!(u.rele && dato_vecchio), "caldaia accesa con termometro muto");
+    REGOLA(!(u.rele && !dato_vecchio && dato_assurdo), "caldaia accesa con valore fuori scala");
+    REGOLA(!dato_vecchio || u.guasto == Guasto::MUTO, "termometro muto non segnalato");
+    REGOLA(!(u.rele && t.modo() == Modo::SPENTO), "caldaia accesa in Spento");
+    REGOLA(!(u.rele && std::isnan(u.richiesta)), "caldaia accesa senza temperatura richiesta");
+    REGOLA(!(u.rele && u.guasto != Guasto::NESSUNO), "caldaia accesa con guasto");
+    REGOLA(!(u.rele && letta >= u.richiesta), "caldaia accesa a temperatura raggiunta");
+    REGOLA(!(u.rele && !rele_prima && letta >= u.richiesta - t.imp.isteresi + 1e-4f), "accesa senza scendere sotto il differenziale");
+    REGOLA(!(bloccato_prima && t.modo() == modo_prima && u.rele), "caldaia riaccesa durante il blocco");
+    REGOLA(u.temporanea_resta_s <= 3600, "temporanea oltre un'ora");
+    REGOLA(!(u.fonte == Fonte::TEMPORANEA && t.modo() != Modo::AUTOMATICO), "temporanea fuori da Automatico");
+    REGOLA(!(u.fonte == Fonte::RISERVA && in.orologio), "riserva con l'ora valida");
+    REGOLA(!(t.modo() == Modo::VACANZA && in.orologio && epoch >= t.fine_vacanza()), "vacanza oltre la fine");
+    if (u.rele && !rele_prima) acceso_da = ms;
+    if (u.rele && t.imp.max_acceso_h > 0)
+      REGOLA(ms - acceso_da < static_cast<uint32_t>(t.imp.max_acceso_h * 3600000.0f), "oltre il tempo massimo");
+
+    std::string js = stato_json(t, u, in);
+    REGOLA(js.size() < 190 && js.front() == '{' && js.back() == '}', "Stato JSON troncato");
+
+    if (passo % 30 == 0) {  // un punto di storico ogni 5 minuti
+      st.aggiungi(dato_vecchio || dato_assurdo ? NAN : letta, u.richiesta, u.rele, in.orologio ? epoch : 0);
+      std::string s = st.testo();
+      size_t pv = s.find(';', s.find(';') + 1);
+      REGOLA(s.size() - pv - 1 == static_cast<size_t>(st.punti()) * 4 && st.punti() <= Storico::N, "Storico di lunghezza errata");
+    }
+
+    accensioni += u.rele && !rele_prima;
+    passi_accesi += u.rele;
+    blocchi += u.guasto == Guasto::TEMPO_MASSIMO && !bloccato_prima;
+    muti += u.guasto == Guasto::MUTO;
+    scale += u.guasto == Guasto::FUORI_SCALA;
+    rele_prima = u.rele;
+  }
+  std::printf("regolazione: %ld giorni, %ld passi, %ld accensioni, caldaia accesa %.0f%% del tempo,\n"
+              "  %ld blocchi per tempo massimo, %ld passi con termometro muto, %ld con valore fuori scala\n",
+              giorni, N, accensioni, 100.0 * passi_accesi / N, blocchi, muti, scale);
+}
+
+// ------------------------------------------------------------------ lettore del programma
+static void stress_programma(long prove) {
+  const char ALFA[] = "0123456789GRNx|";
+  long validi = 0, passo = 0;
+  for (; passo < prove; passo++) {
+    std::string s;
+    if (passo % 3 == 0) {
+      s = programma_casuale();  // valido: deve essere letto e riscritto uguale
+      Programma p;
+      REGOLA(leggi_programma(s, p), "programma valido rifiutato");
+      REGOLA(scrivi_programma(p) == s, "programma non riscritto uguale");
+      continue;
+    }
+    if (passo % 3 == 1) {  // valido con un carattere cambiato, tolto o aggiunto
+      s = programma_casuale();
+      size_t i = static_cast<size_t>(intero(0, static_cast<int>(s.size()) - 1));
+      int k = intero(0, 2);
+      if (k == 0) s[i] = ALFA[intero(0, 14)];
+      else if (k == 1) s.erase(i, 1);
+      else s.insert(i, 1, ALFA[intero(0, 14)]);
+    } else {
+      int n = intero(0, 260);
+      for (int i = 0; i < n; i++) s += ALFA[intero(0, 14)];
+    }
+    Programma p = programma_predefinito(), prima = p;
+    if (leggi_programma(s, p)) {
+      validi++;
+      for (int d = 0; d < 7; d++) {
+        REGOLA(p.g[d].n >= 1 && p.g[d].n <= MAX_FASCE && p.g[d].f[0].minuto == 0, "giorno non valido accettato");
+        for (int k = 0; k < p.g[d].n; k++) {
+          REGOLA(livello_valido(p.g[d].f[k].livello) && p.g[d].f[k].minuto < 1440, "fascia non valida accettata");
+          if (k) REGOLA(p.g[d].f[k].minuto > p.g[d].f[k - 1].minuto, "orari non crescenti accettati");
+        }
+      }
+      REGOLA(scrivi_programma(p) == s, "programma accettato ma riscritto diverso");
+    } else {
+      REGOLA(std::memcmp(&p, &prima, sizeof p) == 0, "programma rifiutato ma modificato");
+    }
+  }
+  std::printf("programma: %ld testi provati, %ld storpiati accettati perché ancora validi\n", prove, validi);
+}
+
+int main() {
+  stress_regolazione(60);
+  stress_programma(300000);
+  if (g_errori) std::printf("%ld violazioni\n", g_errori);
+  else std::printf("nessuna violazione\n");
+  return g_errori ? 1 : 0;
+}

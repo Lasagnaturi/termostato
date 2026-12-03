@@ -118,9 +118,25 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   impostazioni, programma, vacanza; anteprima con `simulazione.js` ancora funzionante.
 - Da verificare sulla centralina vera: autenticazione digest con EventSource/fetch, ora locale di «Fine vacanza».
 
+## Prove di resistenza (3/12/2026)
+
+- `.\strumenti.ps1 stress` → `test/stress_logica.cpp`: 60 giorni a passi di 10 s con eventi casuali
+  (termometro muto, valori assurdi, ora mancante, modalità/impostazioni/programmi/temporanee/vacanze a caso,
+  `millis()` che riparte da zero) e regole di sicurezza controllate a ogni passo; più 300 000 programmi
+  casuali o storpiati dati al lettore. Seme fisso, ~4 s. Esito: nessuna violazione. Verificato che trova
+  gli errori: togliendo il controllo del termometro muto, il tempo massimo o il differenziale fallisce.
+- `.\strumenti.ps1 carico [url utente]` → `test/carico.py`: 6 pagine collegate per 30 s, 60 comandi in
+  sequenza + 12 in parallelo, comandi sbagliati (programma rotto, valore non numerico, modalità inesistente,
+  relè interno), confronto della memoria libera. Sulla centralina vera usa solo comandi innocui.
+  Con la finta centralina: nessun problema (misura la pagina e il protocollo, non la centralina).
+- Pagina con centralina che cade: avviso immediato «Centralina non raggiungibile», ricollegamento da sola
+  ~13 s dopo il ritorno, senza ricaricare.
+- Da fare con l'hardware: `carico` sulla centralina vera (quante pagine regge il web_server, memoria),
+  e una notte con la pagina aperta.
+
 ## Strumenti (tutto dentro la cartella del progetto)
 
-- `.\strumenti.ps1 installa | prove | config | compila | carica | log | finta` — vedi il file.
+- `.\strumenti.ps1 installa | prove | stress | config | compila | carica | log | finta | carico` — vedi il file.
   `.venv\` (ESPHome + compilatore Zig, ~0,5 GB) e `.tools\` (ESP-IDF, cache, ~3 GB) sono ignorati da git.
 - Senza `strumenti.ps1` ESPHome mette ESP-IDF in `AppData\Local\esphome`: usare sempre lo script
   (imposta `ESPHOME_ESP_IDF_PREFIX` ecc.). ESP-IDF non compila da Git Bash (MSYS): usare PowerShell.

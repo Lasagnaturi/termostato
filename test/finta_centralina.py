@@ -20,6 +20,7 @@ import json
 import math
 import queue
 import random
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -29,7 +30,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 RADICE = Path(__file__).resolve().parent.parent
 WEB = RADICE / "web"
-PORTA = 8080
+PORTA = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
 PASSO_STORICO = 300
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 MODI = {"Automatico": "auto", "Manuale": "manuale", "Spento": "spento", "Vacanza": "vacanza"}
