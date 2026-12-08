@@ -97,6 +97,12 @@ button{cursor:pointer}
 .t-pm>button:disabled{opacity:.35;cursor:default}
 .t-pm .why{text-align:center;font-size:14px;color:var(--muted)}
 .t-pm .why b{color:var(--ink);font-weight:600}
+.t-later{align-items:center}
+.t-later>div{flex:1}
+.t-later .t-link{flex:none}
+.t-laterbtn{width:100%;margin:10px 0 4px;display:flex;align-items:center;justify-content:center;gap:8px}
+.t-laterbtn svg{width:20px;height:20px}
+.t-sum{font-weight:600;margin:12px 0 4px}
 .t-link{background:none;border:0;color:var(--focus);font-weight:600;padding:6px 4px;min-height:36px}
 
 /* selettore a segmenti */
@@ -182,6 +188,20 @@ button{cursor:pointer}
 .t-read{min-height:24px;font-size:15px;font-variant-numeric:tabular-nums}
 .t-read b{font-size:18px}
 .t-hotx{color:var(--hot);font-weight:600}
+.t-pnav{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0 4px}
+.t-pnav .t-btn{min-width:44px;padding:0;font-size:20px}
+.t-pnav b{font-size:16px;text-align:center}
+.t-bars{display:flex;align-items:stretch;gap:4px;height:clamp(160px,45vw,220px);margin:8px 0 6px}
+.t-bars.many{gap:2px}
+.t-bar{flex:1 1 0;min-width:0;height:100%;border:0;background:none;padding:0;display:flex;flex-direction:column;align-items:stretch;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;overflow:visible}
+.t-bar em{position:relative;flex:1 1 auto;border-bottom:1px solid var(--line)}
+.t-bar i{position:absolute;left:0;right:0;bottom:0;background:var(--hot);border-radius:4px 4px 1px 1px;opacity:.85}
+.t-bars.many .t-bar i{border-radius:2px 2px 0 0}
+.t-bar span{display:flex;justify-content:center;height:20px;line-height:20px;white-space:nowrap;overflow:visible}
+.t-bars.many .t-bar span{font-size:11px}
+.t-bar.sel i{opacity:1;box-shadow:0 0 0 2px var(--ink)}
+.t-bar.sel span{color:var(--ink);font-weight:700}
+.t-bar.fut span{opacity:.45}
 .t-fig{position:relative;height:clamp(220px,60vw,300px);margin-top:6px;touch-action:pan-y;user-select:none;-webkit-user-select:none}
 .t-fig svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 .t-fig text{fill:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}

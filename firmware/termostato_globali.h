@@ -14,6 +14,36 @@ inline termo::Notifiche g_notifiche; // Telegram: cosa e quando (l'invio è nell
 inline std::string g_tg_testo;       // messaggio in viaggio
 inline termo::Ascolto g_ascolto;     // Telegram: quando chiedere i comandi nuovi
 inline int64_t g_chat_mia = 0;       // l'unica chat da cui si accettano comandi
+inline bool g_sync_modo = false;     // la select «Modalità» segue un cambio fatto dalla logica: non è una scelta
+                                     // (non deve azzerare temporanea né blocco del tempo massimo)
+
+// Memoria permanente (NVS) del diario: chiave base = giornata in corso, base + 1 + posto = blocchi.
+// Gli oggetti di ESPHome si creano una volta sola (ogni make_preference alloca memoria).
+struct MemoriaNVS : termo::Memoria {
+  uint32_t base = 0x44490000;
+  esphome::ESPPreferenceObject posti[termo::Diario::POSTI];
+  bool fatti[termo::Diario::POSTI] = {};
+  esphome::ESPPreferenceObject parz;
+  bool parz_fatta = false;
+
+  esphome::ESPPreferenceObject &posto(int i) {
+    if (!fatti[i]) posti[i] = esphome::global_preferences->make_preference<termo::Blocco>(base + 1 + i, true), fatti[i] = true;
+    return posti[i];
+  }
+  esphome::ESPPreferenceObject &parziale() {
+    if (!parz_fatta) parz = esphome::global_preferences->make_preference<termo::Parziale>(base, true), parz_fatta = true;
+    return parz;
+  }
+  bool leggi_blocco(int i, termo::Blocco &b) override { return posto(i).load(&b); }
+  void scrivi_blocco(int i, const termo::Blocco &b) override {
+    posto(i).save(&b);
+    esphome::global_preferences->sync();  // subito: un'interruzione di corrente non perde il giorno
+  }
+  bool leggi_parziale(termo::Parziale &p) override { return parziale().load(&p); }
+  void scrivi_parziale(const termo::Parziale &p) override { parziale().save(&p); }  // salvata entro 1 minuto
+};
+inline MemoriaNVS g_memoria;
+inline termo::Diario g_diario;       // un riassunto al giorno (scheda Analisi, riepilogo serale)
 
 // Perché la centralina si è (ri)avviata, per la notifica di avvio.
 inline const char *motivo_avvio() {
@@ -35,6 +65,14 @@ inline termo::Modo modo_da_testo(const std::string &s) {
   if (s == "Spento") return termo::Modo::SPENTO;
   if (s == "Vacanza") return termo::Modo::VACANZA;
   return termo::Modo::AUTOMATICO;
+}
+inline const char *testo_modo(termo::Modo m) {
+  switch (m) {
+    case termo::Modo::MANUALE: return "Manuale";
+    case termo::Modo::SPENTO: return "Spento";
+    case termo::Modo::VACANZA: return "Vacanza";
+    default: return "Automatico";
+  }
 }
 
 // ---------------------------------------------------------------- banco di prova

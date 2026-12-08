@@ -18,10 +18,13 @@ esphome:
           if (termo::leggi_programma(id(programma).state, p)) g_logica.prog = p;
           g_logica.imposta_fine_vacanza(id(fine_vacanza).state_as_esptime().timestamp);
           g_logica.imposta_modo(modo_da_testo(id(modalita).current_option()));
+          g_logica.programma_accensione(id(accensione_dt).state_as_esptime().timestamp, id(accensione_t).state);
           g_notifiche.configurate = sizeof("${telegram_token}") > 1 && sizeof("${telegram_chat_id}") > 1;
           g_notifiche.imposta_attive(id(notifiche_tg).state);
           g_chat_mia = std::strtoll("${telegram_chat_id}", nullptr, 10);  // id a 64 bit
           g_notifiche.avvio(motivo_avvio());  // parte quando ci sono Wi-Fi e ora
+          g_memoria.base = ${diario_chiave};   // diario: giornata in corso e giorni salvati
+          g_diario.avvio(g_memoria);
       - script.execute: regola
 
 esp32:
@@ -33,6 +36,7 @@ esp32:
 substitutions:
   telegram_token: !secret telegram_token      # vuoto = notifiche disattivate
   telegram_chat_id: !secret telegram_chat_id
+  diario_chiave: "0x44490000"                 # chiavi del diario in memoria (il banco ne usa altre)
 
 logger:
   level: INFO
@@ -74,14 +78,6 @@ time:
   - platform: sntp
     id: ora
     timezone: Europe/Rome
-    on_time:
-      - seconds: 0
-        minutes: 0
-        hours: 0
-        then:
-          - lambda: |-
-              id(acceso_oggi_s) = 0;
-              id(acceso_oggi).publish_state(0);
 
 esp32_ble_tracker:
   scan_parameters:
@@ -94,9 +90,6 @@ globals:
     type: bool
     initial_value: "false"
   - id: lettura_ms
-    type: uint32_t
-    initial_value: "0"
-  - id: acceso_oggi_s
     type: uint32_t
     initial_value: "0"
 
@@ -113,6 +106,7 @@ script:
             in.giorno = (adesso.day_of_week + 5) % 7;  // ESPHome: 1 = domenica → 0 = lunedì
             in.minuto = adesso.hour * 60 + adesso.minute;
             in.epoch = adesso.timestamp;
+            in.data = termo::giorni_civili(adesso.year, adesso.month, adesso.day_of_month);
           }
           in.lettura = id(lettura_ok);
           in.temperatura = id(temperatura).state;
@@ -126,16 +120,35 @@ script:
             if (u.rele) id(rele).turn_on(); else id(rele).turn_off();
           }
           id(caldaia).publish_state(u.rele);
-          if (g_logica.modo() != prima) {  // vacanza finita → Automatico (anche in memoria)
+          // la logica ha cambiato da sola: le entità seguono (salvate, visibili in pagina)
+          if (u.accensione == 1) {  // accensione programmata: la sua temperatura diventa la Manuale
+            auto n = id(manuale_n).make_call();
+            n.set_value(g_logica.imp.manuale);
+            n.perform();
+          }
+          if (u.accensione != 0) {  // fatta o saltata: non c'è più
+            auto d = id(accensione_dt).make_call();
+            d.set_datetime(2000, 1, 1, 0, 0, 0);
+            d.perform();
+          }
+          if (g_logica.modo() != prima) {  // vacanza finita → Automatico, accensione programmata → Manuale
             auto c = id(modalita).make_call();
-            c.set_option("Automatico");
+            c.set_option(testo_modo(g_logica.modo()));
+            g_sync_modo = true;  // solo memoria e pagina: la logica è già lì (e il blocco resta)
             c.perform();
+            g_sync_modo = false;
           }
           auto s = termo::stato_json(g_logica, u, in);
           if (s != id(stato).state) id(stato).publish_state(s);
 
-          // notifiche: DOPO la decisione sul relè, leggono soltanto
-          g_notifiche.passo(g_logica, u, in, prima, id(batteria).state);
+          // diario e notifiche: DOPO la decisione sul relè, leggono soltanto
+          g_diario.passo(in, u);
+          static int32_t oggi_pubblicato = -2;  // giorno nuovo: la pagina lo sa subito
+          if (g_diario.oggi().data != oggi_pubblicato) {
+            oggi_pubblicato = g_diario.oggi().data;
+            id(oggi).publish_state(g_diario.oggi_json());
+          }
+          g_notifiche.passo(g_logica, u, in, prima, id(batteria).state, g_diario);
 
 interval:
   - interval: 10s
@@ -149,8 +162,11 @@ interval:
           g_storico.aggiungi(buona ? id(temperatura).state : NAN, g_ultima.richiesta, g_ultima.rele,
                                    adesso.is_valid() ? (int64_t) adesso.timestamp : 0);
           id(storico).publish_state(g_storico.testo());
-          if (g_ultima.rele) id(acceso_oggi_s) += 300;
-          id(acceso_oggi).publish_state(id(acceso_oggi_s));
+  - interval: 60s  # la giornata in corso per la scheda Analisi
+    then:
+      - lambda: |-
+          auto s = g_diario.oggi_json();
+          if (s != id(oggi).state) id(oggi).publish_state(s);
   # Telegram: UNA connessione HTTPS alla volta (invio o ascolto), solo con Wi-Fi e ora (cioè Internet).
   - interval: 2s
     then:
@@ -247,6 +263,21 @@ interval:
                         n.set_value(c.t);
                         n.perform();
                       }
+                      if (c.a == termo::Azione::PROGRAMMATA) {  // come la pagina: temperatura, poi l'ora
+                        auto adesso = ora_logica(id(ora).now());
+                        if (adesso.is_valid()) {
+                          int m = termo::minuti_a(c, adesso.hour * 60 + adesso.minute);
+                          auto q = ESPTime::from_epoch_local(adesso.timestamp + 60 * static_cast<time_t>(m));
+                          if (c.alle >= 0) q.hour = c.alle / 60, q.minute = c.alle % 60, q.second = 0;  // ora esatta
+                          auto n = id(accensione_t).make_call();
+                          n.set_value(std::isnan(c.t) ? id(manuale_n).state : c.t);
+                          n.perform();
+                          auto d = id(accensione_dt).make_call();
+                          d.set_datetime(q.year, q.month, q.day_of_month, q.hour, q.minute, q.second);
+                          d.perform();
+                        }
+                      }
+                      if (c.a == termo::Azione::ANNULLA_PROGRAMMATA) id(annulla_accensione).press();
                       const char *modo = c.a == termo::Azione::ACCENDI ? "Manuale"
                                        : c.a == termo::Azione::AUTOMATICO ? "Automatico"
                                        : c.a == termo::Azione::SPENTO ? "Spento" : nullptr;
@@ -332,12 +363,6 @@ sensor:
     accuracy_decimals: 0
     update_interval: 60s
     lambda: return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  - platform: template
-    id: acceso_oggi
-    name: Caldaia accesa oggi
-    unit_of_measurement: s
-    accuracy_decimals: 0
-    update_interval: never
 
 text_sensor:
   - platform: template
@@ -347,6 +372,14 @@ text_sensor:
   - platform: template
     id: storico
     name: Storico
+    update_interval: never
+  - platform: template  # giornata in corso (JSON, vedi Diario::oggi_json)
+    id: oggi
+    name: Oggi
+    update_interval: never
+  - platform: template  # 32 giorni salvati, quelli chiesti con «Blocco giorni»
+    id: giorni
+    name: Giorni
     update_interval: never
   - platform: template
     id: telegram
@@ -371,7 +404,7 @@ select:
     optimistic: true
     restore_value: true
     on_value:
-      - lambda: g_logica.imposta_modo(modo_da_testo(x));
+      - lambda: if (!g_sync_modo) g_logica.imposta_modo(modo_da_testo(x));
       - script.execute: regola
 
 text:
@@ -406,8 +439,28 @@ datetime:
     on_value:
       - lambda: g_logica.imposta_fine_vacanza(id(fine_vacanza).state_as_esptime().timestamp);
       - script.execute: regola
+  # Accensione programmata: a quell'ora passa a Manuale con «Temperatura programmata».
+  # 1/1/2000 = nessuna (la logica ignora le ore prima del 2024). Si azzera da sola quando scatta.
+  - platform: template
+    id: accensione_dt
+    name: Accensione programmata
+    type: datetime
+    optimistic: true
+    restore_value: true
+    initial_value: "2000-01-01 00:00:00"
+    on_value:
+      - lambda: g_logica.programma_accensione(id(accensione_dt).state_as_esptime().timestamp, id(accensione_t).state);
+      - script.execute: regola
 
 button:
+  - platform: template
+    id: annulla_accensione
+    name: Annulla accensione programmata
+    on_press:
+      - lambda: |-
+          auto d = id(accensione_dt).make_call();
+          d.set_datetime(2000, 1, 1, 0, 0, 0);
+          d.perform();
   - platform: template
     name: Riprendi programma
     on_press:
@@ -419,6 +472,34 @@ button:
       - lambda: g_notifiche.prova();
 
 number:
+  # Scheda Analisi: la pagina chiede un blocco di 32 giorni (data / 32), la risposta arriva in «Giorni»
+  - platform: template
+    id: blocco_giorni
+    name: Blocco giorni
+    min_value: 0
+    max_value: 4095
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: false
+    initial_value: 0
+    on_value:
+      - lambda: id(giorni).publish_state(g_diario.testo_blocco(static_cast<uint32_t>(x)));
+
+  # Accensione programmata: temperatura della Manuale che partirà (la pagina la manda prima dell'ora)
+  - platform: template
+    id: accensione_t
+    name: Temperatura programmata
+    min_value: 5
+    max_value: 30
+    step: 0.5
+    initial_value: 21
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: °C
+    on_value:
+      - lambda: g_logica.programma_accensione(g_logica.accensione_quando(), x);
+
   # In Automatico: temperatura per 1 ora (non salvata)
   - platform: template
     id: temporanea

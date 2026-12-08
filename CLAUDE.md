@@ -64,7 +64,7 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 - Pagina propria in `web/` (`termostato.css` + `termostato.js`), servita da `web_server` v3 con
   `css_include` / `js_include` (nessuna risorsa esterna: deve funzionare anche su `192.168.4.1`).
   `web/simulazione.js` + `web/anteprima.html` = prototipo con dati finti, mai nel firmware.
-- Schede: Casa · Programma · Grafico · Vacanza · Impostazioni (con diagnosi).
+- Schede: Casa · Programma · Analisi · Vacanza · Impostazioni (con diagnosi).
 - Modalità: Automatico / Manuale / Spento, più Vacanza (fino a data e ora, poi torna in Automatico).
 - Programma **giorno per giorno** con «Copia su…»; **tre livelli** Giorno / Notte / Ridotta con
   temperatura unica per livello; max 6 fasce al giorno, la prima sempre alle 00:00, passi di 15 min.
@@ -73,26 +73,32 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 - In Automatico, − / + valgono **1 ora** (ogni tocco riparte da un'ora), poi si torna al programma;
   pulsante «Riprendi programma» per annullare prima.
 - Invio delle modifiche dopo ~1,5 s dall'ultimo tocco (meno scritture in memoria).
-- Scheda **Grafico** (3/12/2026): ultime 6 / 12 / 24 h di temperatura, temperatura impostata
-  (tratteggio a gradini) e fasce con caldaia accesa; minima, massima, media, tempo acceso.
-  Storico in RAM della centralina, un punto ogni 5 min (288 punti), perso al riavvio;
-  da esporre con un `text_sensor` a codifica compatta (da definire nella fase 2).
+- **Accendi più tardi** (8/12/2026): dalla Casa (foglio: tra ½ / 1 / 2 / 3 ore oppure «alle HH:MM», temperatura)
+  o da Telegram; vedi «Accensione programmata».
+- Scheda **Analisi** (7/12/2026, prima «Grafico»): Oggi (caldaia accesa, ieri, accensioni e durata media,
+  minima/media/massima), ultime 6 / 12 / 24 h (temperatura, impostata a gradini, fasce accese; storico in
+  RAM, un punto ogni 5 min, perso al riavvio), Storico Settimana / Mese / Anno a barre (ore di caldaia
+  accesa, tocco = dettagli, confronto con il periodo prima solo se quello è registrato all'80 %, oggi
+  escluso), «Scarica dati (CSV)» (`;`, virgola decimale, BOM UTF-8). Niente stima del gas (decisione
+  del proprietario).
 
 ## Firmware (3/12/2026, compilato senza hardware)
 
 - `firmware/termostato.yaml` (ESPHome 2026.11, ESP-IDF, `esp32-c3-devkitm-1`) + `firmware/termostato_logica.h`:
   tutta la logica (programma, temporanea, vacanza, isteresi, sicurezze, stato, storico) è nel `.h`,
-  senza dipendenze da ESPHome, provata da `test/test_logica.cpp` (216 verifiche). Lo YAML collega solo
+  senza dipendenze da ESPHome, provata da `test/test_logica.cpp` (337 verifiche). Lo YAML collega solo
   sensori, relè ed entità. Ogni modifica alla logica passa prima dalle prove.
-- Oggetti della logica (`g_logica`, `g_storico`, `g_ultima`, `g_notifiche`, `modo_da_testo`) in `firmware/termostato_globali.h`,
+- Oggetti della logica (`g_logica`, `g_storico`, `g_ultima`, `g_notifiche`, `g_diario`, `g_memoria`, `modo_da_testo`) in `firmware/termostato_globali.h`,
   non in `globals:`: ESPHome dichiara i globals prima di includere i nostri file.
-- Compilato il 3/12/2026: RAM 44,2 %, flash 80,4 % della partizione (1,8 MB; HTTPS per Telegram ≈ +115 KB),
+- Compilato l'8/12/2026: RAM 44,7 %, flash 81,2 % della partizione (1,8 MB; HTTPS per Telegram ≈ +115 KB),
   nessun avviso sul nostro codice.
 - `safe_mode` c'è già: ESPHome lo aggiunge con `ota:` (10 avvii falliti di fila → solo Wi-Fi + OTA per 5 min).
   Da verificare sul banco (pulsante «Prova safe mode») che in safe mode GPIO4 libero lasci il relè aperto.
 - Regolazione ogni 10 s e a ogni dato del termometro; storico ogni 300 s.
 - Relè `internal: true` (mai comandabile dalla pagina), `restore_mode: ALWAYS_OFF`.
 - Tempo massimo: spegne e **blocca** finché si sceglie di nuovo una modalità (qualsiasi, anche la stessa).
+  Un cambio fatto dalla logica (fine vacanza, accensione programmata) non è una scelta: lo YAML aggiorna la
+  select con `g_sync_modo` e il blocco resta (prima la fine della vacanza lo azzerava; banco `tempo_massimo`).
 - Vacanza senza ora valida: resta in vacanza. Temporanea misurata con `millis()` (vale anche senza ora).
 - Pagina: `web_server` v3, `css_url`/`js_url` vuoti + `css_include`/`js_include` → solo la nostra pagina,
   nessuno script esterno; ESPHome aggiunge un `<esp-app>` vuoto che `termostato.js` rimuove.
@@ -101,10 +107,12 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   text **Programma**; datetime **Fine vacanza**; number **Temporanea** (non salvato), **Giorno**,
   **Ridotta**, **Notte**, **Manuale**, **Temperatura vacanza**, **Differenziale**, **Tempo massimo acceso**,
   **Termometro muto dopo**, **Temperatura senza ora**; button **Riprendi programma**;
+  datetime **Accensione programmata** (1/1/2000 = nessuna), number **Temperatura programmata**,
+  button **Annulla accensione programmata**;
   switch **Notifiche Telegram** e **Comandi da Telegram**; button **Messaggio di prova Telegram** (non «Prova …»: la pagina tratta
-  ogni entità «Prova …» come firmware di banco); text_sensor **Stato**, **Storico** e **Telegram**; sensori Temperatura, Umidità, Batteria termometro,
-  Segnale termometro, Segnale Wi-Fi, In funzione da, Memoria libera, Blocco libero più grande,
-  Caldaia accesa oggi (s);
+  ogni entità «Prova …» come firmware di banco); text_sensor **Stato**, **Storico**, **Telegram**, **Oggi** e **Giorni**;
+  number **Blocco giorni** (richiesta della pagina, non salvato); sensori Temperatura, Umidità, Batteria termometro,
+  Segnale termometro, Segnale Wi-Fi, In funzione da, Memoria libera, Blocco libero più grande;
   binary_sensor Caldaia accesa; Indirizzo IP, Rete Wi-Fi, Versione.
 - **Stato** (JSON): `{"m":"auto|manuale|spento|vacanza","f":"prog|temp|manuale|vacanza|riserva|","l":"G|R|N|",
   "r":20.5|null,"g":"|muto|scala|maxon","c":0|1,"tr":<secondi rimasti della temporanea>,
@@ -113,6 +121,55 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
   valore del sensore; per sapere su quale temperatura ha deciso la logica usare `t`.
   I testi degli avvisi (codice `g`) li scrive la pagina (`faultText` in `termostato.js`).
 
+## Accensione programmata (8/12/2026)
+
+- «Tra 1 ora metti 23»: all'ora scelta passa a **Manuale** con quella temperatura, come se la si scegliesse
+  dalla pagina (resta finché si cambia modalità). Una sola alla volta (la nuova sostituisce la vecchia); vale
+  da qualsiasi modalità; scegliere una modalità NON la toglie (si toglie con «Annulla» o «annulla»).
+- Logica in `Termostato::programma_accensione()` / `passo()` (provata in `test_logica.cpp` e `stress_logica.cpp`):
+  scatta solo con l'ora valida; più di 30 min di ritardo (centralina spenta o senza ora) → saltata;
+  con il blocco del tempo massimo → saltata (non sblocca da sola). In tutti i casi avviso Telegram e
+  `Uscita::accensione` (1 fatta, −1 / −2 saltata). Ore fuori da 2024…2100 = nessuna.
+- YAML: datetime «Accensione programmata» + number «Temperatura programmata» (salvati, quindi sopravvive al
+  riavvio); quando scatta, la regolazione scrive Manuale e Modalità attraverso le entità (come la vacanza
+  finita) e rimette il datetime a 1/1/2000. La pagina manda prima la temperatura, poi l'ora (`localTxt`,
+  stessa conversione di «Fine vacanza»). Senza ora sincronizzata la pagina non la lascia programmare.
+- Telegram (`cerca_ora()` dentro `capisci()`): «tra/fra 1 ora | 2 ore | 30 minuti | un'ora | mezz'ora |
+  1 ora e mezza», «alle 18 | 18:30 | 18.30 | 18 e mezza | 7 e un quarto», «domani alle 6:30»; temperatura =
+  primo numero che non è l'ora (manca → quella Manuale attuale). «alle 22» da solo è un'ora, non 22 °C.
+  Con spegni/auto, negazioni, due ore o un'ora non capita → «non ho capito»; con «?» resta una domanda.
+  «tra» al massimo 24 h; «alle» sull'orologio della logica (`ora_logica`), campi locali esatti.
+  La risposta ripete ora e temperatura capite; «stato» la mostra finché è in attesa.
+- Da verificare sul vero: ora locale giusta nella pagina e nella risposta. Limite noto: la notte del cambio
+  d'ora un «alle 2:30» (ora che non esiste o c'è due volte) e il testo «Alle …» di un'accensione dopo il
+  cambio possono sbagliare di un'ora.
+
+## Diario e scheda Analisi (7/12/2026)
+
+- `termo::Diario` (`termostato_logica.h`): un riassunto al giorno (minuti di caldaia accesa, accensioni =
+  relè da spento ad acceso, minima, massima, media pesata sul tempo; solo temperature valide). Giorno =
+  data locale (`Ingressi::data`, giorni dal 1/1/1970, `giorni_civili`); senza ora si conta lo stesso e la
+  data si assegna quando arriva l'ora («dalle» = minuto stimato d'inizio).
+- Memoria permanente (NVS, 448 KB): blocchi di 32 giorni (`Blocco`, 392 byte, firma + indice), posto =
+  (data / 32) % 115 ≈ 10 anni a giro; un blocco scritto a mezzanotte con `sync()` subito; giornata in corso
+  (`Parziale`, 36 byte) ogni 15 minuti (riavvio = persi al massimo 15 min). Un posto con giorni più recenti
+  non si sovrascrive; formato sconosciuto = vuoto. `MemoriaNVS` in `termostato_globali.h` crea gli oggetti
+  di ESPHome una volta sola (ogni `make_preference` alloca). Chiavi: `diario_chiave` (0x44490000);
+  `banco.yaml` usa 0x44420000, così le prove col tempo finto non sporcano il diario vero.
+- Ora che salta (avanti o indietro): si chiude il giorno in corso e se ne apre uno nuovo; ogni giorno
+  resta al suo posto. Il riepilogo serale prende i conti dal diario (con «ieri» e le accensioni) e
+  riconosce il giorno nuovo dalla data.
+- **Oggi** (JSON, ogni 60 s e subito al cambio di giorno): `{"d":data,"dl":dalle (minuto),"s":secondi
+  accesa,"n":accensioni,"lo","hi","me":°C|null,"p":primo giorno registrato (-1 = nessuno),"i":minuti di ieri (-1)}`.
+- **Giorni**: la pagina scrive l'indice in «Blocco giorni», la risposta è `"<indice>;"` + 9 caratteri
+  base64url per giorno (54 bit: minuti 11 bit, 2047 = assente · accensioni 10 · minima, massima, media
+  10 bit ciascuna, decimi + 100, 1023 = nessuna · 3 bit a zero). Una richiesta alla volta, ripetuta fino
+  a 3 volte se in 4 s non arriva la risposta con lo stesso indice.
+- Finta centralina: archivio in `test/finta_diario.bin` (ignorato da git), 400 giorni inventati alla
+  prima accensione; scenario di banco `analisi` (passa la mezzanotte, legge e decodifica il blocco).
+- Da verificare sul vero: richieste dei blocchi (anno = 12–24 richieste), interruzione di corrente dopo
+  mezzanotte, spazio NVS.
+
 ## Notifiche Telegram (3/12/2026)
 
 - Logica in `termo::Notifiche` (`termostato_logica.h`, provata in `test_logica.cpp` e `stress_logica.cpp`):
@@ -120,7 +177,7 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 - Avvisi: termometro muto (non nei primi «Termometro muto dopo» minuti dall'avvio), valore impossibile
   (se dura 1 min), tempo massimo, ritorno alla normalità (1 min; solo se il guasto era stato avvisato),
   vacanza finita da sola, pila ≤ 15 % (di nuovo dopo ≥ 30 %), avvio con il motivo (`esp_reset_reason`),
-  riepilogo alle 21:00 (solo con l'ora; ore di caldaia, minima/massima/media, pila). Ora dell'evento davanti.
+  riepilogo alle 21:00 (solo con l'ora; ore di caldaia e di ieri, accensioni, minima/massima/media, pila). Ora dell'evento davanti.
 - Contro le raffiche: stesso avviso al massimo ogni 30 min (rimandato, non perso: se il guasto torna entro
   30 min e resta, l'avviso parte allo scadere; regola controllata anche dalla prova di resistenza), max 6 invii/ora, coda di 6 (si perde il più
   vecchio e il messaggio dopo dice quanti), invio fallito → nuovi tentativi dopo 1, 2, 5, 15, 30 min,
@@ -185,7 +242,8 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 
 - `.\strumenti.ps1 stress` → `test/stress_logica.cpp`: 60 giorni a passi di 10 s con eventi casuali
   (termometro muto, valori assurdi, ora mancante, modalità/impostazioni/programmi/temporanee/vacanze a caso,
-  `millis()` che riparte da zero) e regole di sicurezza controllate a ogni passo; più 300 000 programmi
+  `millis()` che riparte da zero, riavvii con il diario in memoria) e regole di sicurezza e del diario
+  controllate a ogni passo; più 300 000 programmi
   casuali o storpiati dati al lettore. Seme fisso, ~4 s. Esito: nessuna violazione. Verificato che trova
   gli errori: togliendo il controllo del termometro muto, il tempo massimo o il differenziale fallisce.
 - `.\strumenti.ps1 carico [url utente]` → `test/carico.py`: 6 pagine collegate per 30 s, 60 comandi in
@@ -213,7 +271,9 @@ Piano B se ricezione/Wi-Fi non reggono: ESP32 DevKitC (WROOM-32) USB-C CH340C, ~
 - Provato il 3/12/2026 sulla finta centralina: 71 verifiche passate; inserendo uno alla volta tre errori
   nella logica (muto, tempo massimo, differenziale) gli scenari falliscono. Con le notifiche: 77 verifiche
   (avvisi muto, ritorno, valore impossibile, tempo massimo, vacanza, avvio); con i comandi da Telegram
-  89 verifiche in 11 scenari. Firmware di banco compilato (RAM 44,7 %, flash 82,6 %). Sul banco vero con Telegram configurato gli scenari mandano messaggi veri
+  89 verifiche in 11 scenari; con il diario (8/12/2026) 97 verifiche in 12 scenari; con l'accensione
+  programmata 13 scenari (senza quello del Wi-Fi: 110 verifiche in 12). Firmware di banco
+  compilato (RAM 45,1 %, flash 83,4 %). Sul banco vero con Telegram configurato gli scenari mandano messaggi veri
   (max 6 all'ora, gli altri aspettano): spegnere «Notifiche Telegram» se non si vogliono.
 - Da vedere sul vero: l'impostazione cambiata un attimo prima del riavvio resta? (ESPHome salva in flash
   ogni minuto; il riavvio da pulsante dovrebbe salvare prima). Togliendo la corrente invece può perdersi.

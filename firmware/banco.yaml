@@ -14,6 +14,9 @@
 packages:
   termostato: !include termostato.yaml
 
+substitutions:
+  diario_chiave: "0x44420000"  # diario del banco separato: le prove non sporcano quello vero
+
 esphome:
   name: termostato-banco
   friendly_name: Termostato banco

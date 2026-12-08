@@ -6,6 +6,7 @@ secrets.yaml
 .tools/
 test/*.exe
 test/*.pdb
+test/*.bin
 
 # File generati da ESPHome
 .esphome/

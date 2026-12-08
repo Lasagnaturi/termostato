@@ -1,5 +1,6 @@
 // Prove della logica del termostato sul PC.  Esecuzione: vedi README («Prove della logica»).
 #include "../firmware/termostato_logica.h"
+#include "memoria_finta.h"
 
 #include <cstdio>
 #include <vector>
@@ -263,13 +264,15 @@ static void testi() {
 struct Sim {
   Termostato t;
   Notifiche n;
+  MemoriaFinta mem;
+  Diario d;
   uint32_t ms = 0;
   int giorno = 0, min0 = 7 * 60;  // giorno e ora a ms = 0
   bool orologio = true, lettura = true, nuovi = true;  // nuovi = arriva un dato a ogni passo
   float temp = 20.0f, pila = 80.0f;
   uint32_t lettura_ms = 0;
   Uscita u;
-  Sim() { n.configurate = true; }
+  Sim() { n.configurate = true, d.avvio(mem); }
   void per(uint32_t durata) {
     uint32_t fine = ms + durata;
     while (ms < fine) ms += 10000, passo();
@@ -282,13 +285,15 @@ struct Sim {
     in.giorno = (giorno + m / 1440) % 7;
     in.minuto = m % 1440;
     in.epoch = 1800000000LL + ms / 1000;
+    in.data = 20000 + m / 1440;
     if (lettura && nuovi) lettura_ms = ms;
     in.lettura = lettura;
     in.temperatura = temp;
     in.lettura_ms = lettura_ms;
     Modo prima = t.modo();
     u = t.passo(in);
-    n.passo(t, u, in, prima, pila);
+    d.passo(in, u);
+    n.passo(t, u, in, prima, pila, d);
   }
   int invia() {  // Telegram risponde subito 200 a tutto quello che può partire
     std::string s;
@@ -415,7 +420,7 @@ static void notifiche() {
     VERIFICA(s.n.in_coda() == 1);
     const std::string &r = s.n.ultimo();
     VERIFICA(ha(r, "📊 Oggi (dalle 20:00): caldaia accesa 0 h 59 min"));
-    VERIFICA(ha(r, "minima 20,0 °C · massima 20,0 °C · media 20,0 °C · pila 80 %."));
+    VERIFICA(ha(r, "0 h 59 min · 1 accensione · minima 20,0 °C · massima 20,0 °C · media 20,0 °C · pila 80 %."));
     s.invia();
     s.per(24 * 60 * MIN);  // il giorno dopo alle 21:01
     VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "📊 Oggi: caldaia accesa"));
@@ -655,6 +660,422 @@ static void comandi() {
   }
 }
 
+
+// ---------------------------------------------------------------- diario
+// Diario a passi di 10 s: data, minuto, relè e temperatura decisi dalla prova.
+struct DSim {
+  MemoriaFinta *m;
+  Diario d;
+  uint32_t ms = 0;
+  int32_t data = 20000;  // 20000 = 4/10/2024 (inizio di un blocco: 20000 % 32 = 0)
+  int minuto = 20 * 60;
+  bool orologio = true, rele = false, lettura = true;
+  float t = 20.0f;
+  explicit DSim(MemoriaFinta &mm) : m(&mm) { d.avvio(mm); }
+  void per(uint32_t durata) {
+    uint32_t fine = ms + durata;
+    while (ms < fine) {
+      ms += 10000;
+      if (ms % 60000 == 0 && ++minuto == 1440) minuto = 0, data++;
+      Ingressi in;
+      in.ora_ms = ms;
+      in.orologio = orologio;
+      if (orologio) in.data = data, in.minuto = minuto, in.giorno = (data + 3) % 7;
+      in.lettura = lettura;
+      in.temperatura = t;
+      Uscita u;
+      u.rele = rele;
+      d.passo(in, u);
+    }
+  }
+};
+// Decodifica di testo_blocco (come la pagina): minuti accesa, accensioni, minima, massima, media.
+struct GiornoLetto { int acceso, accensioni; float lo, hi, me; };
+static bool leggi_giorno(const std::string &s, int k, GiornoLetto &g) {
+  static const std::string A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  size_t p = s.find(';') + 1 + 9 * k;
+  uint64_t v = 0;
+  for (int i = 0; i < 9; i++) v = (v << 6) | A.find(s[p + i]);
+  v >>= 3;
+  auto t = [](uint64_t x) { return x == 1023 ? NAN : (static_cast<float>(x) - 100) / 10; };
+  g.me = t(v & 1023), g.hi = t((v >> 10) & 1023), g.lo = t((v >> 20) & 1023);
+  g.accensioni = static_cast<int>((v >> 30) & 1023), g.acceso = static_cast<int>(v >> 40);
+  return g.acceso != 2047;
+}
+
+static void diario() {
+  CASO("diario: date in giorni dal 1/1/1970");
+  VERIFICA(giorni_civili(1970, 1, 1) == 0 && giorni_civili(2000, 3, 1) == 11017);
+  VERIFICA(giorni_civili(2024, 2, 29) == 19782 && giorni_civili(2026, 12, 7) == 20794);
+
+  CASO("diario: a mezzanotte il giorno si chiude (minuti accesa, accensioni, minima, massima, media)");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.t = 18.0f, s.rele = true;
+    s.per(60 * MIN);          // 20:00–21:00 accesa a 18 °C
+    s.rele = false, s.t = 22.0f;
+    s.per(60 * MIN);          // 21:00–22:00 spenta a 22 °C
+    s.rele = true;
+    s.per(30 * MIN);          // 22:00–22:30 di nuovo accesa: seconda accensione
+    s.rele = false;
+    s.per(90 * MIN - 10000);  // fino alle 23:59:50 a 22 °C
+    VERIFICA(s.d.oggi().data == 20000 && s.d.oggi().dalle == 20 * 60);
+    VERIFICA(s.d.oggi().accensioni == 2 && s.d.oggi().acceso_ms == 90 * MIN - 10000);  // il primo passo non conta
+    s.per(MIN);               // 00:00:50 del giorno dopo
+    Giornata g;
+    VERIFICA(s.d.cerca(20000, g) && g.acceso_min == 90 && g.accensioni == 2);
+    VERIFICA(g.t_min == 180 && g.t_max == 220 && g.t_med == 210);  // 1 h a 18, 3 h a 22 → 21,0
+    VERIFICA(s.d.oggi().data == 20001 && s.d.oggi().dalle == 0 && s.d.oggi().acceso_ms == 0);
+    VERIFICA(s.d.ieri_min() == 90);
+    VERIFICA(!s.d.cerca(20001, g) && !s.d.cerca(19999, g));
+    VERIFICA(m.scritture_blocco == 1);  // una scrittura al giorno
+  }
+
+  CASO("diario: accensioni contate solo quando il relè passa da spento ad acceso");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.rele = true;
+    s.per(3 * 60 * MIN);
+    VERIFICA(s.d.oggi().accensioni == 1);
+    s.rele = false, s.per(MIN), s.rele = true, s.per(MIN);
+    VERIFICA(s.d.oggi().accensioni == 2);
+  }
+
+  CASO("diario: la giornata in corso si salva ogni 15 minuti e riparte dopo un riavvio");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.rele = true;
+    s.per(61 * MIN);
+    VERIFICA(m.scritture_parz == 5);  // alla prima ora valida + ogni 15 minuti
+    DSim r(m);                        // riavvio alle 21:01: si riprende dalle 21:00
+    r.ms = 5000, r.minuto = 21 * 60 + 1;
+    VERIFICA(r.d.oggi().acceso_ms / 60000 == 60 && r.d.oggi().dalle == 20 * 60 && r.d.oggi().accensioni == 1);
+    r.rele = true, r.per(9 * MIN);
+    VERIFICA(r.d.oggi().acceso_ms / 60000 == 68 && r.d.oggi().accensioni == 2);  // dopo il riavvio è un'altra accensione
+  }
+
+  CASO("diario: riavvio dopo mezzanotte → il giorno salvato si chiude, il nuovo conta dall'avvio");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.rele = true, s.per(31 * MIN);   // 20:00–20:31 accesa, salvato alle 20:30
+    DSim r(m);                        // spenta fino al giorno dopo alle 7:00
+    r.data = 20001, r.minuto = 7 * 60;
+    r.per(MIN);
+    Giornata g;
+    VERIFICA(r.d.cerca(20000, g) && g.acceso_min == 30);
+    VERIFICA(r.d.oggi().data == 20001 && r.d.oggi().dalle == 7 * 60 && r.d.oggi().primo == 20000);
+  }
+
+  CASO("diario: avvio senza ora, poi l'ora arriva → quello contato è di oggi, «dalle» all'avvio");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.orologio = false, s.rele = true;
+    s.minuto = 6 * 60;
+    s.per(2 * 60 * MIN);
+    VERIFICA(s.d.oggi().data == -1 && m.scritture_parz >= 1);
+    s.orologio = true;
+    s.per(MIN);
+    VERIFICA(s.d.oggi().data == 20000 && s.d.oggi().dalle == 6 * 60 && s.d.oggi().acceso_ms / 60000 == 120);
+  }
+
+  CASO("diario: blocchi di 32 giorni (dal 31° al 32° si cambia blocco)");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.data = 20000 + 31, s.minuto = 23 * 60;
+    s.rele = true, s.per(2 * 60 * MIN);  // 31 → 32 → (33 non ancora)
+    Giornata g;
+    VERIFICA(s.d.cerca(20031, g) && g.acceso_min == 60);
+    VERIFICA(m.blocchi.count(625 % Diario::POSTI) == 1 && m.blocchi[625 % Diario::POSTI].indice == 625);
+    s.per(24 * 60 * MIN);
+    VERIFICA(s.d.cerca(20032, g) && g.acceso_min == 1440 && s.d.cerca(20031, g));
+    VERIFICA(m.blocchi[626 % Diario::POSTI].indice == 626);
+  }
+
+  CASO("diario: posto con giorni di 10 anni fa → riusato; posto con giorni più recenti → non toccato");
+  {
+    MemoriaFinta m;
+    Blocco vecchio;
+    vecchio.firma = Diario::FIRMA_BLOCCO, vecchio.indice = 625 - Diario::POSTI;
+    vecchio.g[0].data = static_cast<uint16_t>(vecchio.indice * 32), vecchio.g[0].acceso_min = 77;
+    m.blocchi[625 % Diario::POSTI] = vecchio;
+    DSim s(m);
+    s.per(5 * 60 * MIN);
+    Giornata g;
+    VERIFICA(s.d.cerca(20000, g) && !s.d.cerca(vecchio.indice * 32, g));
+    VERIFICA(m.blocchi[625 % Diario::POSTI].indice == 625 && m.blocchi[625 % Diario::POSTI].g[1].data == 0);
+
+    MemoriaFinta m2;
+    Blocco nuovo = vecchio;
+    nuovo.indice = 625 + Diario::POSTI, nuovo.g[0].data = static_cast<uint16_t>(nuovo.indice * 32);
+    m2.blocchi[625 % Diario::POSTI] = nuovo;
+    DSim s2(m2);
+    s2.per(5 * 60 * MIN);
+    VERIFICA(!s2.d.cerca(20000, g) && m2.blocchi[625 % Diario::POSTI].indice == nuovo.indice);
+    VERIFICA(m2.scritture_blocco == 0);
+
+    MemoriaFinta m3;  // formato sconosciuto: ignorato e riscritto
+    Blocco strano = vecchio;
+    strano.firma = 0x12345678, strano.indice = 625;
+    m3.blocchi[625 % Diario::POSTI] = strano;
+    DSim s3(m3);
+    s3.per(5 * 60 * MIN);
+    VERIFICA(s3.d.cerca(20000, g) && m3.blocchi[625 % Diario::POSTI].firma == Diario::FIRMA_BLOCCO);
+  }
+
+  CASO("diario: ora che salta avanti e indietro → ogni giorno resta al suo posto");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.rele = true, s.per(10 * MIN);
+    s.data = 20005, s.per(20 * MIN);   // avanti di 5 giorni
+    s.data = 20001, s.per(30 * MIN);   // indietro
+    s.data = 20002, s.per(MIN);
+    Giornata g;
+    VERIFICA(s.d.cerca(20000, g) && g.acceso_min == 10);
+    VERIFICA(s.d.cerca(20005, g) && g.acceso_min == 20);
+    VERIFICA(s.d.cerca(20001, g) && g.acceso_min == 30);
+    VERIFICA(!s.d.cerca(20003, g) && s.d.oggi().data == 20002 && s.d.oggi().primo == 20000);
+  }
+
+  CASO("diario: niente temperatura con termometro muto o valore assurdo");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.lettura = false;
+    s.per(60 * MIN);
+    VERIFICA(s.d.oggi().t_min == T_NESSUNA && std::isnan(s.d.media_oggi()));
+    s.minuto = 1439, s.per(MIN);
+    Giornata g;
+    VERIFICA(s.d.cerca(20000, g) && g.t_min == T_NESSUNA && g.t_med == T_NESSUNA);
+  }
+
+  CASO("diario: testo del blocco per la pagina e JSON di oggi");
+  {
+    MemoriaFinta m;
+    DSim s(m);
+    s.t = 19.5f, s.rele = true;
+    s.per(4 * 60 * MIN + MIN);  // 20:00 → 00:01
+    std::string b = s.d.testo_blocco(625);
+    VERIFICA(b.size() == 4 + 32 * 9 && b.rfind("625;", 0) == 0);
+    GiornoLetto g;
+    VERIFICA(leggi_giorno(b, 0, g) && g.acceso == 240 && g.accensioni == 1);
+    VERIFICA(std::fabs(g.lo - 19.5f) < 0.01f && std::fabs(g.hi - 19.5f) < 0.01f && std::fabs(g.me - 19.5f) < 0.01f);
+    VERIFICA(!leggi_giorno(b, 1, g) && !leggi_giorno(b, 31, g));
+    std::string vuoto = s.d.testo_blocco(3);  // mai registrato
+    VERIFICA(vuoto.rfind("3;", 0) == 0 && !leggi_giorno(vuoto, 0, g));
+    std::string j = s.d.oggi_json();
+    VERIFICA(ha(j, "{\"d\":20001,\"dl\":0,\"s\":60,\"n\":0,\"lo\":19.5,\"hi\":19.5,\"me\":19.5,\"p\":20000,\"i\":240}"));
+    s.t = -3.25f, s.lettura = true;  // (n = 0: l'accensione era di ieri)
+    s.per(MIN);
+    VERIFICA(ha(s.d.oggi_json(), "\"lo\":-3.2") || ha(s.d.oggi_json(), "\"lo\":-3.3"));
+  }
+
+  CASO("diario: riepilogo serale con il confronto con ieri e le accensioni");
+  {
+    Sim s;
+    s.min0 = 20 * 60;
+    s.per(25 * 60 * MIN);  // fino alle 21:00 del giorno dopo
+    const std::string &u = s.n.ultimo();
+    VERIFICA(ha(u, "📊 Oggi: caldaia accesa") && ha(u, " (ieri ") && ha(u, " min) · "));
+  }
+}
+
+// ---------------------------------------------------------------- accensione programmata
+static void accensione() {
+  const int64_t E = 1800000000LL;  // Sim: epoch a ms = 0 (lunedì 07:00)
+
+  CASO("accensione programmata: all'ora passa a Manuale con la sua temperatura, una volta");
+  {
+    Sim s;
+    s.t.programma_accensione(E + 3600, 23.0f);
+    s.per(10000);
+    VERIFICA(testo_accensione(s.t) == "⏰ Alle 08:00 (tra 1 h 00 min) passa a Manuale 23,0 °C");
+    s.per(59 * MIN - 20000);
+    VERIFICA(s.t.modo() == Modo::AUTOMATICO && s.t.accensione_quando() == E + 3600 && s.n.in_coda() == 0);
+    s.per(70000);  // 08:00
+    VERIFICA(s.t.modo() == Modo::MANUALE && s.t.imp.manuale == 23.0f && s.u.rele);
+    VERIFICA(s.t.accensione_quando() == 0 && testo_accensione(s.t).empty());
+    VERIFICA(s.n.in_coda() == 1 && ha(s.n.ultimo(), "08:00 · ⏰ Accensione programmata: Manuale 23,0 °C."));
+    s.per(30 * MIN);
+    VERIFICA(s.n.in_coda() == 1 && s.t.modo() == Modo::MANUALE);
+  }
+
+  CASO("accensione programmata: un passo solo con accensione = 1, anche da Spento e Vacanza");
+  {
+    Sim s;
+    s.t.imposta_modo(Modo::SPENTO);
+    s.t.programma_accensione(E + 600, 21.5f);
+    int fatte = 0;
+    for (int i = 0; i < 120; i++) s.per(10000), fatte += s.u.accensione == 1;
+    VERIFICA(fatte == 1 && s.t.modo() == Modo::MANUALE && s.u.richiesta == 21.5f);
+    Sim v;
+    v.t.imposta_fine_vacanza(E + 86400);
+    v.t.imposta_modo(Modo::VACANZA);
+    v.t.programma_accensione(E + 600, 22.0f);
+    v.per(11 * MIN);
+    VERIFICA(v.t.modo() == Modo::MANUALE && v.u.fonte == Fonte::MANUALE);
+  }
+
+  CASO("accensione programmata: scegliere una modalità non la toglie (si toglie con «annulla»)");
+  {
+    Sim s;
+    s.t.programma_accensione(E + 600, 22.0f);
+    s.t.imposta_modo(Modo::SPENTO);
+    s.t.temporanea(19.0f, 0);
+    VERIFICA(s.t.accensione_quando() == E + 600);
+    s.t.annulla_accensione();
+    s.per(20 * MIN);
+    VERIFICA(s.t.modo() == Modo::SPENTO && s.n.in_coda() == 0);
+  }
+
+  CASO("accensione programmata: senza ora aspetta; entro 30 min fa, oltre si salta e lo dice");
+  {
+    Sim s;
+    s.t.programma_accensione(E + 600, 22.0f);
+    s.orologio = false;
+    s.per(30 * MIN);
+    VERIFICA(s.t.modo() == Modo::AUTOMATICO && s.t.accensione_quando() == E + 600);
+    s.orologio = true;
+    s.per(10000);  // 20 minuti di ritardo: si fa
+    VERIFICA(s.u.accensione == 1 && s.t.modo() == Modo::MANUALE);
+
+    Sim l;
+    l.t.programma_accensione(E + 600, 22.0f);
+    l.orologio = false;
+    l.per(41 * MIN);
+    l.orologio = true;
+    l.per(10000);  // 31 minuti di ritardo: troppo tardi
+    VERIFICA(l.u.accensione == -1 && l.t.modo() == Modo::AUTOMATICO && l.t.accensione_quando() == 0);
+    VERIFICA(ha(l.n.ultimo(), "⏰ Accensione programmata saltata: l'ora è passata da più di 30 minuti"));
+  }
+
+  CASO("accensione programmata: non sblocca il tempo massimo (salta e lo dice)");
+  {
+    Sim s;
+    s.t.imp.max_acceso_h = 1;
+    s.t.imp.manuale = 25.0f;
+    s.t.imposta_modo(Modo::MANUALE);
+    s.per(61 * MIN);
+    VERIFICA(s.t.bloccato() && !s.u.rele);
+    s.t.programma_accensione(E + 62 * 60, 26.0f);
+    s.per(2 * MIN);
+    VERIFICA(s.t.bloccato() && !s.u.rele && s.t.imp.manuale == 25.0f && s.t.accensione_quando() == 0);
+    VERIFICA(ha(s.n.ultimo(), "saltata: caldaia bloccata per il tempo massimo"));
+  }
+
+  CASO("accensione programmata: ore impossibili = nessuna; temperatura entro 5…30");
+  {
+    Termostato t;
+    t.programma_accensione(0, 22.0f);
+    VERIFICA(t.accensione_quando() == 0);
+    t.programma_accensione(946684800LL, 22.0f);  // 1/1/2000: datetime «vuoto»
+    VERIFICA(t.accensione_quando() == 0);
+    t.programma_accensione(5000000000LL, 22.0f);
+    VERIFICA(t.accensione_quando() == 0);
+    t.programma_accensione(E, 40.0f);
+    VERIFICA(t.accensione_quando() == E && t.accensione_t() == 30.0f);
+    t.programma_accensione(E, NAN);  // NAN = temperatura invariata
+    VERIFICA(t.accensione_t() == 30.0f);
+    VERIFICA(testo_accensione(t) == "⏰ Appena torna l'ora passa a Manuale 30,0 °C");  // mai visto l'orologio
+  }
+
+  CASO("accensione programmata: «domani alle …» nel testo");
+  {
+    Sim s;
+    s.per(10000);
+    s.t.programma_accensione(E + 86400 - 1800, 21.0f);  // domani 06:30
+    VERIFICA(ha(testo_accensione(s.t), "⏰ Domani alle 06:30 (tra 23 h 30 min)"));
+  }
+
+  CASO("comandi: «tra 1 ora metti 23 gradi», «alle 18:30 22» e varianti");
+  {
+    const Modo A = Modo::AUTOMATICO, M = Modo::MANUALE, S = Modo::SPENTO, V = Modo::VACANZA;
+    auto tra = [](const char *x, int m, float t) {
+      Comando c = capisci(x, Modo::AUTOMATICO);
+      return c.a == Azione::PROGRAMMATA && c.tra == m && c.alle < 0 && !c.domani &&
+             (std::isnan(t) ? std::isnan(c.t) : c.t == t);
+    };
+    auto alle = [](const char *x, int m, float t, bool domani) {
+      Comando c = capisci(x, Modo::SPENTO);
+      return c.a == Azione::PROGRAMMATA && c.alle == m && c.tra < 0 && c.domani == domani &&
+             (std::isnan(t) ? std::isnan(c.t) : c.t == t);
+    };
+    VERIFICA(tra("tra 1 ora metti 23 gradi", 60, 23.0f));
+    VERIFICA(tra("Tra un'ora 23", 60, 23.0f));
+    VERIFICA(tra("tra un’ora 23", 60, 23.0f));  // apostrofo tipografico
+    VERIFICA(tra("fra mezz'ora 22,5", 30, 22.5f));
+    VERIFICA(tra("accendi tra 1h a 21", 60, 21.0f));
+    VERIFICA(tra("tra 2 ore e mezza", 150, NAN));
+    VERIFICA(tra("tra 1 ora e 15 minuti 20", 75, 20.0f));
+    VERIFICA(tra("tra 45 minuti a 20 gradi", 45, 20.0f));
+    VERIFICA(tra("tra 30min 19,3", 30, 19.5f));
+    VERIFICA(tra("tra 1,5 ore 22", 90, 22.0f));
+    VERIFICA(tra("23 gradi tra 2 ore", 120, 23.0f));
+    VERIFICA(alle("alle 18:30 22", 1110, 22.0f, false));
+    VERIFICA(alle("alle 18.30 22", 1110, 22.0f, false));
+    VERIFICA(alle("alle 18,30 a 22", 1110, 22.0f, false));
+    VERIFICA(alle("accendi alle 18 a 22", 1080, 22.0f, false));
+    VERIFICA(alle("alle ore 7 e mezza 21", 450, 21.0f, false));
+    VERIFICA(alle("alle 7 e un quarto 21", 435, 21.0f, false));
+    VERIFICA(alle("alle 7 e 45 21", 465, 21.0f, false));
+    VERIFICA(alle("alle 22", 1320, NAN, false));  // l'ora, non 22 °C
+    VERIFICA(alle("domani alle 6 20", 360, 20.0f, true));
+    VERIFICA(alle("alle 0:15", 15, NAN, false));
+    VERIFICA(capisci("tra 1 ora 23", M).a == Azione::PROGRAMMATA && capisci("tra 1 ora 23", V).a == Azione::PROGRAMMATA);
+
+    CASO("comandi: ora non capita, spegni/auto con l'ora, negazioni, domande → nessun comando");
+    VERIFICA(capisci("accendi alle 18 a 40", S).a == Azione::FUORI_LIMITI);
+    VERIFICA(capisci("tra 1 ora 4", A).a == Azione::FUORI_LIMITI);
+    const char *no[] = {"alle 25", "alle 18.5", "alle 18:75", "tra 2 23", "tra 25 ore", "tra 0 minuti",
+                        "tra un po'", "domani", "domani tra 2 ore", "spegni tra 1 ora", "auto alle 18",
+                        "non accendere tra 1 ora", "tra 1 ora e alle 18", "alle", "tra"};
+    for (const char *x : no) {
+      VERIFICA(capisci(x, A).a == Azione::NON_CAPITO);
+      if (capisci(x, A).a != Azione::NON_CAPITO) std::printf("    (%s)\n", x);
+    }
+    VERIFICA(capisci("tra 1 ora accendi?", A).a == Azione::STATO);
+    VERIFICA(capisci("annulla", M).a == Azione::ANNULLA_PROGRAMMATA);
+    VERIFICA(capisci("Annulla accensione", A).a == Azione::ANNULLA_PROGRAMMATA);
+    VERIFICA(capisci("non annullare", A).a == Azione::NON_CAPITO);
+    VERIFICA(capisci("accendi 21 per 2 ore", S).a == Azione::ACCENDI);  // senza tra/alle: come prima
+    VERIFICA(capisci("accendi 21 per 2 ore", S).t == 21.0f);
+
+    CASO("comandi: minuti fino all'accensione");
+    Comando c;
+    c.alle = 1110;
+    VERIFICA(minuti_a(c, 1000) == 110 && minuti_a(c, 1110) == 1440 && minuti_a(c, 1200) == 1350);
+    c.domani = true;
+    VERIFICA(minuti_a(c, 600) == 1950 && minuti_a(c, 1200) == 1350);
+    c = Comando{};
+    c.tra = 90;
+    VERIFICA(minuti_a(c, 1439) == 90);
+    VERIFICA(minuti_a(Comando{}, 600) == -1);
+  }
+
+  CASO("comandi: risposta con ora e temperatura capite, e nello stato");
+  {
+    Sim s;
+    s.per(10000);
+    Comando c = capisci("tra 1 ora 23", Modo::AUTOMATICO);
+    s.t.programma_accensione(E + 10 + 60 * minuti_a(c, 7 * 60), c.t);
+    s.per(10000);
+    std::string r = risposta(c, s.t, s.u, 20.0f);
+    VERIFICA(ha(r, "Fatto: ⏰ Alle 08:00 (tra 0 h 60 min)") || ha(r, "Fatto: ⏰ Alle 08:00 (tra 1 h 00 min)"));
+    VERIFICA(ha(r, "passa a Manuale 23,0 °C.\nScrivi «annulla» per toglierla.\n🕒 Automatico"));
+    VERIFICA(r.find("⏰", r.find("annulla")) == std::string::npos);  // non ripetuta nel riassunto
+    VERIFICA(ha(risposta(capisci("stato", Modo::AUTOMATICO), s.t, s.u, 20.0f), "\n⏰ Alle 08:00"));
+    s.t.annulla_accensione();
+    VERIFICA(ha(risposta(capisci("annulla", Modo::AUTOMATICO), s.t, s.u, 20.0f), "Fatto: nessuna accensione programmata.\n"));
+    VERIFICA(ha(AIUTO_TELEGRAM, "«tra 1 ora 23»"));
+  }
+}
+
 int main() {
   std::printf("Prove della logica del termostato\n");
   programma();
@@ -665,6 +1086,8 @@ int main() {
   testi();
   notifiche();
   comandi();
+  diario();
+  accensione();
   std::printf("\n%d verifiche, %d fallite\n", totali, fallite);
   return fallite ? 1 : 0;
 }

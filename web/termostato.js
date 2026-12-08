@@ -6,10 +6,12 @@
    Contratto con il backend:
      backend.connect(cb)   cb(stato) a ogni aggiornamento
      backend.send(cmd, a)  comandi: mode · manual · override · cancelOverride · set · program
-                           · vacation · endVacation
+                           · vacation · endVacation · schedule {at, temp} · cancelSchedule
+     backend.days(k)       Promise con i 32 giorni del blocco k (null = non arrivato), vedi «Analisi»
    Stato (decisioni in CLAUDE.md): (temp, hum, batt, lastSeen, bleRssi, heating, mode, manualSet, override,
-          levels{G,R,N}, program, vacanza{until,temp}, settings{ist,maxOn,timeout,riserva},
-          timeOk, now, fault, diag, connected) */
+          levels{G,R,N}, program, vacanza{until,temp}, sched{at,temp} (accensione programmata, at 0 = nessuna),
+          settings{ist,maxOn,timeout,riserva},
+          timeOk, now, fault, diag, connected, history, today) */
 (function () {
 'use strict';
 
@@ -126,9 +128,10 @@ var IC = {
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
   chev: '<path d="M9 6l6 6-6 6"/>',
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
-  grafico: '<path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/>',
+  analisi: '<path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/>',
   minus: '<path d="M5 12h14"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>'
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  sveglia: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M5 3L2 6M19 3l3 3"/>'
 };
 function icon(n) {
   return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + IC[n] + '</svg>';
@@ -138,7 +141,7 @@ var FLAME = '<svg class="flame" viewBox="0 0 24 24" aria-hidden="true"><path fil
 /* ---------- stato dell'interfaccia ---------- */
 var S = null;                 // ultimo stato dal backend
 var backend = null;
-var ui = { tab: 'casa', range: 24, scrub: false, lastHtml: '', ro: null, edit: null, vacUntil: null, vacTemp: 12, pressing: false, dirty: false };
+var ui = { later: null, tab: 'casa', range: 24, per: 'sett', off: 0, bar: -1, csv: false, scrub: false, lastHtml: '', ro: null, edit: null, vacUntil: null, vacTemp: 12, pressing: false, dirty: false };
 var pend = {};                // modifiche in attesa di invio (1,5 s dopo l'ultimo tocco)
 var root, main, sheet, toastT;
 
@@ -171,12 +174,14 @@ var SPEC = {
   'set.maxOn': { min: 0, max: 8, step: 1, f: function (v) { return v ? v + ' h' : 'Disattivato'; } },
   'set.timeout': { min: 2, max: 30, step: 1, f: function (v) { return v + ' min'; } },
   'set.riserva': { min: 5, max: 25, step: 0.5, f: fDeg },
-  'vac.temp': { min: 5, max: 20, step: 0.5, f: fDeg, local: true }
+  'vac.temp': { min: 5, max: 20, step: 0.5, f: fDeg, local: true },
+  'acc.temp': { min: 5, max: 30, step: 0.5, f: fDeg, local: true }
 };
 function realVal(key) {
   var k = key.split('.');
   if (k[0] === 'lv') return S.levels[k[1]];
   if (k[0] === 'set') return S.settings[k[1]];
+  if (k[0] === 'acc') return ui.later ? ui.later.temp : 21;
   return ui.vacTemp;
 }
 function val(key) { return pv(key, realVal(key)); }
@@ -280,12 +285,67 @@ function viewCasa() {
     [['auto', 'Automatico'], ['manuale', 'Manuale'], ['spento', 'Spento']].map(function (m) {
       return '<button type="button" data-act="mode" data-v="' + m[0] + '" aria-pressed="' + (S.mode === m[0]) + '">' + m[1] + '</button>';
     }).join('') + '</div>' +
+    laterCard() +
     '<div class="t-stats"><div><small>Umidità</small><b>' + (S.hum == null ? '--' : Math.round(S.hum) + '%') + '</b></div>' +
     '<div><small>Batteria</small><b>' + (S.batt == null ? '--' : S.batt + '%') + '</b></div>' +
     '<div><small>Letto</small><b' + (stale ? ' class="t-ko"' : '') + '>' + (S.lastSeen ? fAgo(S.now - S.lastSeen) : '--') + '</b></div></div>' +
     '<div class="t-card"><h2>Oggi · ' + DAYS_L[dayIdx(now)] + '</h2>' + bar(prog[dayIdx(now)], minOf(now)) + HOURS +
     '<p class="t-note">' + prog[dayIdx(now)].map(function (p) { return fHM(p.m) + ' ' + LV[p.l]; }).join(' · ') + '</p></div>';
   return h;
+}
+
+/* ---------- Accendi più tardi (accensione programmata: a quell'ora passa a Manuale) ---------- */
+function schedAt() { return S.sched && S.sched.at > 1704067200000 ? S.sched.at : 0; }   // prima del 2024 = nessuna
+function fWhen(ts) {   // «alle 18:30», «domani alle 07:00», «ven 26 dic, 07:00»
+  var d = new Date(ts), t = new Date(S.now);
+  var g = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(t.getFullYear(), t.getMonth(), t.getDate())) / 86400000);
+  return g === 0 ? 'alle ' + fClock(ts) : g === 1 ? 'domani alle ' + fClock(ts) : fDate(ts);
+}
+function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+function laterCard() {
+  var at = schedAt();
+  if (at) {
+    return '<div class="t-alert info t-later">' + icon('sveglia') + '<div><b>' + cap(fWhen(at)) + ' si accende</b>' +
+      'Passa a Manuale ' + fDeg(S.sched.temp) + '</div>' +
+      '<button type="button" class="t-link" data-act="laterno">Annulla</button></div>';
+  }
+  return '<button type="button" class="t-btn t-laterbtn" data-act="later"' + (S.timeOk ? '' : ' disabled') + '>' +
+    icon('sveglia') + 'Accendi più tardi…</button>' +
+    (S.timeOk ? '' : '<p class="t-note">Per programmare un\'accensione serve l\'ora: la centralina non è sincronizzata.</p>');
+}
+function openLater() {
+  ui.later = { tra: 60, alle: '', temp: clampT(S.manualSet != null ? S.manualSet : 21) };
+  renderSheet();
+}
+function laterAt() {
+  var l = ui.later;
+  if (l.alle) {
+    var p = l.alle.split(':'), d = new Date(S.now);
+    d.setHours(+p[0], +p[1], 0, 0);
+    if (d.getTime() <= S.now) d.setDate(d.getDate() + 1);
+    return d.getTime();
+  }
+  return Math.round((S.now + l.tra * 60000) / 60000) * 60000;
+}
+function renderLater() {
+  var l = ui.later, at = laterAt();
+  var chips = [30, 60, 120, 180].map(function (m) {
+    return '<button type="button" data-act="latertra" data-v="' + m + '" aria-pressed="' + (!l.alle && l.tra === m) + '">' +
+      (m < 60 ? 'Tra mezz\'ora' : m === 60 ? 'Tra un\'ora' : 'Tra ' + m / 60 + ' ore') + '</button>';
+  }).join('');
+  sheet.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Accendi più tardi"><div class="t-grab"></div>' +
+    '<h2>Accendi più tardi</h2>' +
+    '<p class="t-note" style="margin-top:0">All\'ora scelta passa a <b>Manuale</b>, come se lo premessi tu, e resta così finché non cambi modalità.</p>' +
+    '<div class="t-chips">' + chips + '</div>' +
+    '<div class="t-field"><label for="t-later-at">Oppure alle</label>' +
+    '<input id="t-later-at" type="time" data-act="lateralle" value="' + l.alle + '"></div>' +
+    '<div class="t-row"><span>Temperatura</span>' + stepper('acc.temp', 'temperatura') + '</div>' +
+    '<p class="t-sum">' + cap(fWhen(at)) + ' (tra ' + fDur((at - S.now) / 60000) + ') passa a Manuale ' + fDeg(l.temp) + '</p>' +
+    (schedAt() ? '<p class="t-note">Sostituisce quella già programmata (' + fWhen(schedAt()) + ').</p>' : '') +
+    (S.timeOk ? '' : '<p class="t-note t-ko">Serve l\'ora: la centralina non è sincronizzata.</p>') +
+    '<div class="t-actions"><button type="button" class="t-btn" data-act="close">Annulla</button>' +
+    '<button type="button" class="t-btn pri" data-act="laterok"' + (S.timeOk ? '' : ' disabled') + '>Programma</button></div></div>';
+  sheet.hidden = false;
 }
 
 /* ---------- Programma ---------- */
@@ -313,6 +373,7 @@ function openEdit(d) {
   renderSheet();
 }
 function renderSheet() {
+  if (ui.later) { renderLater(); return; }
   var e = ui.edit;
   if (!e) { sheet.hidden = true; sheet.innerHTML = ''; return; }
   var old = sheet.firstChild, top = old ? old.scrollTop : 0;
@@ -397,7 +458,7 @@ function viewImpostazioni() {
     row('Indirizzo', esc(dg.ip || '--')) +
     row('Ora', S.timeOk ? 'sincronizzata · ' + fClock(S.now) : 'non disponibile', S.timeOk ? 't-ok' : 't-ko') +
     row('Relè', S.heating && !S.fault ? 'chiuso (caldaia accesa)' : 'aperto') +
-    row('Acceso oggi', dg.onToday == null ? '--' : fUptime(dg.onToday)) +
+    row('Acceso oggi', S.today ? fDur(S.today.s / 60) : '--') +
     row('Memoria libera', dg.heap == null ? '--' : Math.round(dg.heap / 1024) + ' KB' +
       (dg.block == null ? '' : ' · blocco più grande ' + Math.round(dg.block / 1024) + ' KB')) +
     row('In funzione da', dg.uptime == null ? '--' : fUptime(dg.uptime)) +
@@ -436,7 +497,7 @@ function tgCard() {
     '<button type="button" class="t-btn" data-act="tgtest" style="width:100%;margin-top:12px"' + (g.k && on ? '' : ' disabled') + '>Manda un messaggio di prova</button></div>';
 }
 
-/* ---------- Grafico ----------
+/* ---------- Analisi: ultime ore ----------
    Storico dalla centralina: { step: secondi tra due punti, end: ora dell'ultimo punto (ms),
    t: temperature, s: impostate (null = spento), h: caldaia accesa 0/1 }, il più vecchio per primo. */
 function histPoints(hours) {
@@ -451,18 +512,18 @@ function readout(p, last) {
   return '<b>' + fDeg(p.t) + '</b> ' + (last ? 'adesso' : 'alle ' + fClock(p.ts)) +
     ' · impostata ' + (p.s == null ? 'spento' : fDeg(p.s)) + (p.h ? ' · <span class="t-hotx">caldaia accesa</span>' : '');
 }
-function viewGrafico() {
+function chartCard() {
   var pts = histPoints(ui.range);
   var seg = '<div class="t-seg" role="group" aria-label="Periodo">' + [6, 12, 24].map(function (h) {
     return '<button type="button" data-act="range" data-v="' + h + '" aria-pressed="' + (ui.range === h) + '">' + h + ' h</button>';
   }).join('') + '</div>';
-  if (pts.length < 2) return alerts() + '<div class="t-card"><div class="t-gh"><h2>Andamento</h2>' + seg + '</div>' +
+  if (pts.length < 2) return '<div class="t-card"><div class="t-gh"><h2>Ultime ore</h2>' + seg + '</div>' +
     '<p class="t-note">Ancora pochi dati: la centralina registra un punto ogni 5 minuti.</p></div>';
   var tv = pts.map(function (p) { return p.t; }).filter(function (x) { return x != null; });
   var on = pts.filter(function (p) { return p.h; }).length * S.history.step;
   var avg = tv.reduce(function (a, b) { return a + b; }, 0) / tv.length;
   var span = pts.length * S.history.step;
-  return alerts() + '<div class="t-card"><div class="t-gh"><h2>Andamento</h2>' + seg + '</div>' +
+  return '<div class="t-card"><div class="t-gh"><h2>Ultime ore</h2>' + seg + '</div>' +
     '<div class="t-read" id="t-read" aria-live="polite">' + readout(pts[pts.length - 1], true) + '</div>' +
     '<div class="t-fig" id="t-fig" role="img" aria-label="Temperatura delle ultime ' + ui.range + ' ore"></div>' +
     '<div class="t-legend"><span><i class="ln"></i>In casa</span><span><i class="ds"></i>Impostata</span><span><i class="bd"></i>Caldaia accesa</span></div>' +
@@ -473,6 +534,222 @@ function viewGrafico() {
     '<div><small>Caldaia accesa</small><b>' + fUptime(on) + ' <small style="display:inline">(' + Math.round(on / span * 100) + '%)</small></b></div></div>' +
     '<p class="t-note">Dati tenuti in memoria dalla centralina: un punto ogni 5 minuti, si azzerano se si riavvia.</p>';
 }
+/* ---------- Analisi ----------
+   Oggi (S.today, dal text_sensor Oggi), le ultime 24 ore (Storico) e lo storico giornaliero: la
+   centralina tiene un riassunto al giorno in blocchi di 32 giorni (indice = data / 32), chiesti uno
+   alla volta con backend.days(indice) e tenuti qui. Date = giorni dal 1/1/1970 (data locale). */
+var MONTHS = ['gen', 'feb', 'mar', 'apr', 'mag', 'giu', 'lug', 'ago', 'set', 'ott', 'nov', 'dic'];
+var MONTHS_L = ['gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno', 'luglio', 'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre'];
+var dayCache = {}, dayLoading = {}, dayFail = {}, dayQueue = [], dayBusy = false, todaySeen = null;
+
+function dnum(dt) { return Math.round(Date.UTC(dt.getFullYear(), dt.getMonth(), dt.getDate()) / 86400000); }
+function ddate(n) { return new Date(1970, 0, 1 + n); }
+function todayNum() { return S.today && S.today.d > 0 ? S.today.d : dnum(new Date(S.now)); }
+function fDur(min) {
+  min = Math.round(min || 0);
+  if (min >= 6000) return Math.round(min / 60) + ' h';
+  var h = min / 60 | 0, m = min % 60;
+  return h ? h + ' h ' + pad(m) + ' min' : m + ' min';
+}
+function fDay(n) {
+  return ddate(n).toLocaleDateString('it-IT', { weekday: 'short', day: 'numeric', month: 'short' });
+}
+/* "<indice>;" + 9 caratteri per giorno (vedi Diario::testo_blocco nel firmware) */
+function decodeDays(txt) {
+  var p = String(txt).split(';');
+  if (p.length < 2 || !/^\d+$/.test(p[0]) || p[1].length < 9 * 32) return null;
+  var A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_', out = [];
+  for (var k = 0; k < 32; k++) {
+    var s = p[1].substr(9 * k, 9), bits = 0, nb = 0, i = 0;
+    var take = function (n) {
+      while (nb < n) { bits = bits * 64 + Math.max(0, A.indexOf(s[i++])); nb += 6; }
+      var d = Math.pow(2, nb - n), v = Math.floor(bits / d);
+      bits -= v * d; nb -= n;
+      return v;
+    };
+    var t = function (v) { return v === 1023 ? null : (v - 100) / 10; };
+    var m = take(11), n = take(10), lo = t(take(10)), hi = t(take(10)), me = t(take(10));
+    out.push(m === 2047 ? null : { m: m, n: n, lo: lo, hi: hi, me: me });
+  }
+  return { idx: +p[0], days: out };
+}
+/* un giorno: undefined = non ancora arrivato dalla centralina, null = nessun dato */
+function dayRec(n) {
+  var t = todayNum(), o = S.today;
+  if (n === t && o && o.d === t) return { m: o.s / 60, n: o.n, lo: o.lo, hi: o.hi, me: o.me };
+  if (n > t || !o || o.p < 0 || n < o.p) return null;
+  var b = dayCache[Math.floor(n / 32)];
+  return b ? b[n % 32] : undefined;
+}
+function needDays(a, b) {
+  var t = todayNum(), p = S.today && S.today.p >= 0 ? S.today.p : t;
+  a = Math.max(a, p); b = Math.min(b, t - 1);   // oggi viene da S.today
+  for (var k = Math.floor(a / 32); a <= b && k <= Math.floor(b / 32); k++) loadBlock(k);
+}
+function loadBlock(k) {
+  if (dayCache[k] || dayLoading[k] || !backend || !backend.days) return;
+  if (dayFail[k] && Date.now() - dayFail[k] < 20000) return;
+  dayLoading[k] = true;
+  dayQueue.push(k);
+  pumpDays();
+}
+function pumpDays() {
+  if (dayBusy || !dayQueue.length) return;
+  var k = dayQueue.shift();
+  dayBusy = true;
+  backend.days(k).then(function (d) {
+    dayBusy = false;
+    delete dayLoading[k];
+    if (d) dayCache[k] = d; else dayFail[k] = Date.now();
+    if (ui.tab === 'analisi') render();
+    pumpDays();
+  });
+}
+/* giorno nuovo: il blocco di ieri ha un giorno in più */
+function syncToday() {
+  var d = S.today ? S.today.d : null;
+  if (d === todaySeen) return;
+  if (todaySeen > 0) delete dayCache[Math.floor(todaySeen / 32)];
+  if (d > 0) delete dayCache[Math.floor(d / 32)];
+  todaySeen = d;
+}
+function sumRange(a, b) {
+  var r = { min: 0, days: 0, n: 0, me: 0, mc: 0, loaded: true };
+  for (var d = a; d <= b; d++) {
+    var x = dayRec(d);
+    if (x === undefined) { r.loaded = false; continue; }
+    if (!x) continue;
+    r.min += x.m; r.days++; r.n += x.n;
+    if (x.me != null) { r.me += x.me; r.mc++; }
+  }
+  r.me = r.mc ? r.me / r.mc : null;
+  return r;
+}
+/* periodo: settimana (lun–dom), mese o anno; off = quanti periodi indietro */
+function period(kind, off) {
+  var t = todayNum(), td = ddate(t), items = [], a, b, title;
+  if (kind === 'sett') {
+    a = t - dayIdx(td) + 7 * off; b = a + 6;
+    for (var i = 0; i < 7; i++) items.push({ a: a + i, b: a + i, label: DAYS[i], long: fDay(a + i) });
+    var da = ddate(a), db = ddate(b);
+    title = da.getDate() + (da.getMonth() !== db.getMonth() ? ' ' + MONTHS[da.getMonth()] : '') + ' – ' + db.getDate() + ' ' + MONTHS[db.getMonth()] +
+      (db.getFullYear() !== td.getFullYear() ? ' ' + db.getFullYear() : '');
+  } else if (kind === 'mese') {
+    var f = new Date(td.getFullYear(), td.getMonth() + off, 1), l = new Date(f.getFullYear(), f.getMonth() + 1, 0);
+    a = dnum(f); b = dnum(l);
+    for (var d = a; d <= b; d++) {
+      var g = d - a + 1;
+      items.push({ a: d, b: d, label: g === 1 || g % 5 === 0 ? String(g) : '', long: fDay(d) });
+    }
+    title = MONTHS_L[f.getMonth()] + ' ' + f.getFullYear();
+  } else {
+    var y = td.getFullYear() + off;
+    a = dnum(new Date(y, 0, 1)); b = dnum(new Date(y, 11, 31));
+    for (var m = 0; m < 12; m++)
+      items.push({ a: dnum(new Date(y, m, 1)), b: dnum(new Date(y, m + 1, 0)), label: MONTHS[m].charAt(0).toUpperCase(), long: MONTHS_L[m] + ' ' + y, month: true });
+    title = String(y);
+  }
+  return { a: a, b: b, items: items, title: title };
+}
+var PREV = { sett: 'la settimana prima', mese: 'il mese prima', anno: "l'anno prima" };
+
+function viewAnalisi() {
+  syncToday();
+  return alerts() + todayCard() + chartCard() + historyCard();
+}
+function todayCard() {
+  var o = S.today;
+  if (!o) return '<div class="t-card"><h2>Oggi</h2><p class="t-note">In attesa dei dati dalla centralina…</p></div>';
+  var m = o.s / 60, avg = o.n && m >= 1 ? m / o.n : null;
+  var h = '<div class="t-card"><h2>Oggi</h2><div class="t-stats">' +
+    '<div><small>Caldaia accesa</small><b>' + fDur(m) + '</b>' + (o.i >= 0 ? '<small>ieri ' + fDur(o.i) + '</small>' : '') + '</div>' +
+    '<div><small>Accensioni</small><b>' + o.n + '</b>' + (avg != null ? '<small>in media ' + fDur(avg) + '</small>' : '') + '</div>' +
+    '<div><small>Media in casa</small><b>' + fDeg(o.me) + '</b>' + (o.lo != null ? '<small>' + fDeg(o.lo) + ' – ' + fDeg(o.hi) + '</small>' : '') + '</div>' +
+    '</div>';
+  if (o.d < 0) h += '<p class="t-note">Ora non ancora disponibile: il conteggio è della giornata in corso.</p>';
+  else if (o.dl > 0) h += '<p class="t-note">Conteggio dalle ' + fHM(o.dl) + ' (la centralina era spenta o si è riavviata).</p>';
+  if (o.n >= 6 && avg < 8)
+    h += '<p class="t-note">Accensioni brevi e frequenti: si può provare ad allargare il differenziale (Impostazioni).</p>';
+  return h + '</div>';
+}
+function historyCard() {
+  var t = todayNum(), P = period(ui.per, ui.off), Q = period(ui.per, ui.off - 1);
+  needDays(Q.a, P.b);
+  var sums = P.items.map(function (it) { return sumRange(it.a, Math.min(it.b, t)); });
+  var tot = sumRange(P.a, Math.min(P.b, t)), prev = sumRange(Q.a, Q.b);
+  var max = 60;
+  sums.forEach(function (s) { if (s.min > max) max = s.min; });
+  var seg = '<div class="t-seg" role="group" aria-label="Periodo">' + [['sett', 'Settimana'], ['mese', 'Mese'], ['anno', 'Anno']].map(function (p) {
+    return '<button type="button" data-act="per" data-v="' + p[0] + '" aria-pressed="' + (ui.per === p[0]) + '">' + p[1] + '</button>';
+  }).join('') + '</div>';
+  var nav = '<div class="t-pnav"><button type="button" class="t-btn" data-act="off" data-v="-1" aria-label="Periodo precedente">‹</button>' +
+    '<b>' + esc(P.title) + '</b><button type="button" class="t-btn" data-act="off" data-v="1" aria-label="Periodo successivo"' + (ui.off >= 0 ? ' disabled' : '') + '>›</button></div>';
+  var bars = '<div class="t-bars' + (P.items.length > 12 ? ' many' : '') + '">' + P.items.map(function (it, k) {
+    var s = sums[k], fut = it.a > t, hpc = s.days ? Math.max(2, s.min / max * 100) : 0;
+    return '<button type="button" class="t-bar' + (fut ? ' fut' : '') + (ui.bar === k ? ' sel' : '') + '" data-act="bar" data-v="' + k + '"' +
+      ' aria-label="' + esc(it.long) + ': ' + (s.days ? fDur(s.min) : 'nessun dato') + '"><em><i style="height:' + hpc.toFixed(1) + '%"></i></em><span>' + it.label + '</span></button>';
+  }).join('') + '</div>';
+  var rd;
+  if (ui.bar >= 0 && ui.bar < P.items.length) {
+    var it = P.items[ui.bar], s = sums[ui.bar], x = it.month ? null : dayRec(it.a);
+    rd = '<b>' + esc(it.long) + '</b> · ' + (!s.days ? 'nessun dato' :
+      (s.min < 0.5 ? 'caldaia mai accesa' : 'caldaia accesa ' + fDur(s.min) + (it.month ? ' (' + fDur(s.min / s.days) + ' al giorno)' : '')) +
+      ' · ' + s.n + (s.n === 1 ? ' accensione' : ' accensioni') +
+      (it.month ? (s.me != null ? ' · media ' + fDeg(s.me) : '') : x && x.lo != null ? ' · ' + fDeg(x.lo) + ' / ' + fDeg(x.me) + ' / ' + fDeg(x.hi) : ''));
+  } else {
+    rd = 'Tocca una barra per i dettagli.';
+  }
+  var h = '<div class="t-card"><h2>Storico</h2>' + seg + nav + bars + '<div class="t-read">' + rd + '</div>';
+  if (!S.today || S.today.p < 0) h += '<p class="t-note">Ancora nessun giorno registrato.</p>';
+  else if (!tot.loaded || !prev.loaded) h += '<p class="t-note">Carico i giorni dalla centralina…</p>';
+  h += '</div><div class="t-stats t-four">' +
+    '<div><small>Caldaia accesa</small><b>' + fDur(tot.min) + '</b></div>' +
+    '<div><small>Al giorno</small><b>' + (tot.days ? fDur(tot.min / tot.days) : '--') + '</b></div>' +
+    '<div><small>Accensioni</small><b>' + tot.n + '</b></div>' +
+    '<div><small>Media in casa</small><b>' + fDeg(tot.me) + '</b></div></div>';
+  var full = sumRange(P.a, Math.min(P.b, t - 1));   // giorni finiti: oggi non è ancora completo
+  // confronto solo se il periodo prima è registrato quasi tutto (all'inizio dello storico non lo è)
+  if (full.days && prev.days >= 0.8 * (Q.b - Q.a + 1) && prev.min > 0) {
+    var dlt = Math.round(((full.min / full.days) / (prev.min / prev.days) - 1) * 100);
+    h += '<p class="t-note">Rispetto a ' + PREV[ui.per] + ': ' + (dlt > 0 ? '+' : dlt < 0 ? '−' : '') + Math.abs(dlt) + ' % di ore al giorno' +
+      ' (' + fDur(full.min / full.days) + ' contro ' + fDur(prev.min / prev.days) + (P.b >= t ? ', oggi escluso' : '') + ').</p>';
+  }
+  h += '<div class="t-card"><h2>Scarica i dati</h2><p class="t-note">Un file CSV (si apre con Excel) con tutti i giorni salvati e le ultime 24 ore, un punto ogni 5 minuti.</p>' +
+    '<button type="button" class="t-btn" data-act="csv"' + (ui.csv ? ' disabled' : '') + '>' + (ui.csv ? 'Preparo il file…' : 'Scarica dati (CSV)') + '</button>' +
+    '<p class="t-note">La centralina tiene un riassunto al giorno per circa 10 anni (salvato a mezzanotte) e salva la giornata in corso ogni 15 minuti.</p></div>';
+  return h;
+}
+function downloadCsv() {
+  var t = todayNum(), p = S.today && S.today.p >= 0 ? S.today.p : t, fine = Date.now() + 120000;
+  ui.csv = true; render(true);
+  (function wait() {
+    needDays(p, t);
+    if (!sumRange(p, t).loaded && Date.now() < fine) { setTimeout(wait, 400); return; }
+    var num = function (v, dec) { return v == null ? '' : (+v).toFixed(dec).replace('.', ','); };
+    var ymd = function (dt) { return dt.getFullYear() + '-' + pad(dt.getMonth() + 1) + '-' + pad(dt.getDate()); };
+    var L = ['Data;Caldaia accesa (min);Caldaia accesa (ore);Accensioni;Minima (°C);Media (°C);Massima (°C)'], miss = 0;
+    for (var d = p; d <= t; d++) {
+      var r = dayRec(d);
+      if (r === undefined) miss++;
+      if (!r) continue;
+      L.push([ymd(ddate(d)), Math.round(r.m), num(r.m / 60, 2), r.n, num(r.lo, 1), num(r.me, 1), num(r.hi, 1)].join(';'));
+    }
+    L.push('', 'Ultime 24 ore (un punto ogni 5 minuti)', 'Ora;Temperatura (°C);Impostata (°C);Caldaia accesa');
+    histPoints(24).forEach(function (q) {
+      var dt = new Date(q.ts);
+      L.push([ymd(dt) + ' ' + fClock(q.ts), num(q.t, 1), num(q.s, 1), q.h ? 1 : 0].join(';'));
+    });
+    var blob = new Blob(['﻿' + L.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'termostato-' + ymd(new Date()) + '.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
+    ui.csv = false; render(true);
+    toast(miss ? 'File salvato, ma ' + miss + ' giorni non sono arrivati dalla centralina' : 'File salvato');
+  })();
+}
+
 function mountChart() {
   var fig = document.getElementById('t-fig');
   if (ui.ro) ui.ro.disconnect();
@@ -555,15 +832,15 @@ function drawChart(fig) {
 }
 
 /* ---------- disegno ---------- */
-var TABS = [['casa', 'Casa'], ['programma', 'Programma'], ['grafico', 'Grafico'], ['vacanza', 'Vacanza'], ['impostazioni', 'Impostazioni']];
+var TABS = [['casa', 'Casa'], ['programma', 'Programma'], ['analisi', 'Analisi'], ['vacanza', 'Vacanza'], ['impostazioni', 'Impostazioni']];
 function render(force) {
   if (!S) return;
   var ae = document.activeElement;
   if (!force && (ui.pressing || (ae && main.contains(ae) && ae.tagName === 'INPUT'))) { ui.dirty = true; return; }
   ui.dirty = false;
-  var v = { casa: viewCasa, programma: viewProgramma, grafico: viewGrafico, vacanza: viewVacanza, impostazioni: viewImpostazioni }[ui.tab];
+  var v = { casa: viewCasa, programma: viewProgramma, analisi: viewAnalisi, vacanza: viewVacanza, impostazioni: viewImpostazioni }[ui.tab];
   var html = v();
-  if (html !== ui.lastHtml) { ui.lastHtml = html; main.innerHTML = html; if (ui.tab === 'grafico') mountChart(); }
+  if (html !== ui.lastHtml) { ui.lastHtml = html; main.innerHTML = html; if (ui.tab === 'analisi') mountChart(); }
   root.querySelector('.t-conn').className = 't-conn' + (S.connected ? '' : ' off');
   root.querySelector('.t-conn span').textContent = S.connected ? (S.timeOk ? fClock(S.now) : 'collegato') : 'non collegato';
 }
@@ -592,7 +869,8 @@ function onClick(ev) {
   else if (act === 'resume') { delete pend.ovr; send('cancelOverride'); }
   else if (act === 'step') {
     var key = b.getAttribute('data-key'), nv = clampStep(key, val(key) + (+b.getAttribute('data-d')) * SPEC[key].step);
-    if (SPEC[key].local) { ui.vacTemp = nv; render(true); }
+    if (key === 'acc.temp') { ui.later.temp = nv; renderSheet(); }
+    else if (SPEC[key].local) { ui.vacTemp = nv; render(true); }
     else setPend(key, nv, function (x) { send('set', { key: key, value: x }); });
   }
   else if (act === 'edit') openEdit(+b.getAttribute('data-day'));
@@ -608,12 +886,25 @@ function onClick(ev) {
     (v ? v.split(',') : []).forEach(function (x) { if (+x !== ui.edit.day) ui.edit.copy[x] = true; });
     renderSheet();
   }
-  else if (act === 'close') { ui.edit = null; renderSheet(); }
+  else if (act === 'close') { ui.edit = null; ui.later = null; renderSheet(); }
+  else if (act === 'later') openLater();
+  else if (act === 'latertra') { ui.later.tra = +v; ui.later.alle = ''; renderSheet(); }
+  else if (act === 'laterok') {
+    var at = laterAt(), lt = ui.later.temp;
+    send('schedule', { at: at, temp: lt });
+    ui.later = null; renderSheet();
+    toast(cap(fWhen(at)) + ' passa a Manuale ' + fDeg(lt));
+  }
+  else if (act === 'laterno') { send('cancelSchedule'); toast('Accensione programmata tolta'); }
   else if (act === 'save') saveEdit();
   else if (act === 'vacq') { ui.vacUntil = quick(+v); render(true); }
   else if (act === 'startvac') { send('vacation', { until: ui.vacUntil, temp: ui.vacTemp }); toast('Vacanza attivata'); }
   else if (act === 'endvac') { send('endVacation'); ui.vacUntil = null; toast('Bentornato: programma automatico'); }
   else if (act === 'range') { ui.range = +v; render(true); }
+  else if (act === 'per') { ui.per = v; ui.off = 0; ui.bar = -1; render(true); }
+  else if (act === 'off') { ui.off = Math.min(0, ui.off + +v); ui.bar = -1; render(true); }
+  else if (act === 'bar') { ui.bar = ui.bar === +v ? -1 : +v; render(true); }
+  else if (act === 'csv') { if (!ui.csv) downloadCsv(); }
   else if (act === 'tg') { S.tgOn = v === '1'; render(true); send('tg', v === '1'); }
   else if (act === 'tgcmd') { S.tgCmd = v === '1'; render(true); send('tgCmd', v === '1'); }
   else if (act === 'tgtest') { send('tgTest'); toast('Messaggio di prova in partenza'); }
@@ -625,6 +916,9 @@ function onChange(ev) {
   if (act === 'time' && ui.edit) {
     var p = t.value.split(':'); if (p.length < 2) return;
     ui.edit.slots[+t.getAttribute('data-i')].m = Math.round((+p[0] * 60 + +p[1]) / 15) * 15 % 1440;
+    renderSheet();
+  } else if (act === 'lateralle' && ui.later) {
+    ui.later.alle = t.value;
     renderSheet();
   } else if (act === 'vacuntil') {
     var ts = new Date(t.value).getTime(); if (!isNaN(ts)) ui.vacUntil = ts;
@@ -646,7 +940,7 @@ function start() {
   renderNav();
   document.addEventListener('click', onClick);
   document.addEventListener('change', onChange);
-  sheet.addEventListener('click', function (e) { if (e.target === sheet) { ui.edit = null; renderSheet(); } });
+  sheet.addEventListener('click', function (e) { if (e.target === sheet) { ui.edit = null; ui.later = null; renderSheet(); } });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && ui.edit) { ui.edit = null; renderSheet(); } });
   main.addEventListener('pointerdown', function () { ui.pressing = true; });
   document.addEventListener('pointerup', function () { ui.pressing = false; if (ui.dirty) setTimeout(render, 0); });
@@ -664,8 +958,8 @@ function esphome() {
   var st = {
     temp: null, hum: null, batt: null, lastSeen: null, bleRssi: null, heating: false, mode: 'auto',
     manualSet: 20, override: null, levels: { G: 20.5, R: 18, N: 17 }, program: '', vacanza: { until: 0, temp: 12 },
-    settings: { ist: 0.3, maxOn: 4, timeout: 5, riserva: 17 }, timeOk: false, now: Date.now(), fault: null,
-    diag: {}, connected: false, history: null, tg: null, tgOn: false, tgCmd: false
+    sched: { at: 0, temp: 21 }, settings: { ist: 0.3, maxOn: 4, timeout: 5, riserva: 17 }, timeOk: false, now: Date.now(), fault: null,
+    diag: {}, connected: false, history: null, today: null, tg: null, tgOn: false, tgCmd: false
   };
   var MODE_IN = { Automatico: 'auto', Manuale: 'manuale', Spento: 'spento', Vacanza: 'vacanza' };
   var MODE_OUT = { auto: 'Automatico', manuale: 'Manuale', spento: 'Spento', vacanza: 'Vacanza' };
@@ -679,7 +973,7 @@ function esphome() {
     'Temperatura': function (v) { st.temp = v; }, 'Umidità': function (v) { st.hum = v; },
     'Batteria termometro': function (v) { st.batt = v; }, 'Segnale termometro': function (v) { st.bleRssi = v; },
     'Segnale Wi-Fi': function (v) { st.diag.wifi = v; }, 'In funzione da': function (v) { st.diag.uptime = v; },
-    'Memoria libera': function (v) { st.diag.heap = v; }, 'Blocco libero più grande': function (v) { st.diag.block = v; }, 'Caldaia accesa oggi': function (v) { st.diag.onToday = v; }
+    'Memoria libera': function (v) { st.diag.heap = v; }, 'Blocco libero più grande': function (v) { st.diag.block = v; }
   };
   var cb, es, last = 0, ready = false, queued = false;
 
@@ -724,6 +1018,8 @@ function esphome() {
     else if (dom === 'text_sensor') {
       if (name === 'Stato') stato(v);
       else if (name === 'Storico') st.history = history(v);
+      else if (name === 'Oggi') { try { st.today = JSON.parse(v); } catch (x) { st.today = null; } }
+      else if (name === 'Giorni') daysGot(v);
       else if (name === 'Indirizzo IP') st.diag.ip = v;
       else if (name === 'Rete Wi-Fi') st.diag.net = v ? 'casa' : 'riserva';
       else if (name === 'Versione') st.diag.version = v;
@@ -734,6 +1030,8 @@ function esphome() {
     else if (dom === 'select' && name === 'Modalità') st.mode = MODE_IN[v] || st.mode;
     else if (dom === 'text' && name === 'Programma') st.program = v;
     else if (dom === 'datetime' && name === 'Fine vacanza') st.vacanza.until = localTs(v);
+    else if (dom === 'datetime' && name === 'Accensione programmata') st.sched.at = localTs(v);
+    else if (dom === 'number' && name === 'Temperatura programmata') { if (num(v) != null) st.sched.temp = num(v); }
     else if (dom === 'number' && name === 'Manuale') { if (num(v) != null) st.manualSet = num(v); }
     else if (dom === 'number' && NUM[name]) { if (num(v) != null) st[NUM[name][0]][NUM[name][1]] = num(v); }
   }
@@ -767,10 +1065,43 @@ function esphome() {
       .catch(function () { toast('Comando non arrivato alla centralina'); return false; });
   }
   function setNum(name, v) { return post('number', name, 'set', { value: String(v) }); }
+
+  /* Giorni salvati: si chiede un blocco con «Blocco giorni» e la risposta arriva in «Giorni»
+     (che inizia con l'indice). Una richiesta alla volta; senza risposta in 4 s si richiede (3 volte). */
+  var dq = [], dw = null;
+  function daysNext() {
+    if (dw || !dq.length) return;
+    dw = dq.shift();
+    dw.tries = 0;
+    daysAsk();
+  }
+  function daysAsk() {
+    var w = dw;
+    w.tries++;
+    fetch('/number/' + encodeURIComponent('Blocco giorni') + '/set', {
+      method: 'POST', body: new URLSearchParams({ value: String(w.k) }), credentials: 'same-origin'
+    }).catch(function () {});
+    clearTimeout(w.timer);
+    w.timer = setTimeout(function () {
+      if (dw !== w) return;
+      if (w.tries < 3) { daysAsk(); return; }
+      dw = null; w.res(null); daysNext();
+    }, 4000);
+  }
+  function daysGot(txt) {
+    var g = decodeDays(txt);
+    if (!g || !dw || g.idx !== dw.k) return;
+    var w = dw;
+    clearTimeout(w.timer);
+    dw = null;
+    w.res(g.days);
+    daysNext();
+  }
   function setMode(m) { return post('select', 'Modalità', 'set', { option: MODE_OUT[m] }); }
 
   return {
     connect: function (f) { cb = f; open(); },
+    days: function (k) { return new Promise(function (res) { dq.push({ k: k, res: res }); daysNext(); }); },
     send: function (cmd, a) {
       if (cmd === 'mode') setMode(a);
       else if (cmd === 'manual') setNum('Manuale', a);
@@ -785,6 +1116,10 @@ function esphome() {
           .then(function (ok) { return ok && post('datetime', 'Fine vacanza', 'set', { value: localTxt(a.until) }); })
           .then(function (ok) { return ok && setMode('vacanza'); });
       else if (cmd === 'endVacation') setMode('auto');
+      else if (cmd === 'schedule')   // prima la temperatura, poi l'ora (si ferma al primo errore)
+        setNum('Temperatura programmata', a.temp)
+          .then(function (ok) { return ok && post('datetime', 'Accensione programmata', 'set', { value: localTxt(a.at) }); });
+      else if (cmd === 'cancelSchedule') post('button', 'Annulla accensione programmata', 'press');
       else if (cmd === 'tg') post('switch', 'Notifiche Telegram', a ? 'turn_on' : 'turn_off');
       else if (cmd === 'tgCmd') post('switch', 'Comandi da Telegram', a ? 'turn_on' : 'turn_off');
       else if (cmd === 'tgTest') post('button', 'Messaggio di prova Telegram', 'press');
@@ -792,6 +1127,6 @@ function esphome() {
   };
 }
 
-window.Termostato = { parseProgram: parseProgram, serialize: serialize, normalize: normalize, target: target, levelAt: levelAt };
+window.Termostato = { parseProgram: parseProgram, serialize: serialize, normalize: normalize, target: target, levelAt: levelAt, decodeDays: decodeDays };
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else setTimeout(start, 0);
 })();

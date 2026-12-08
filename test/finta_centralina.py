@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 RADICE = Path(__file__).resolve().parent.parent
 WEB = RADICE / "web"
+DIARIO = RADICE / "test" / "finta_diario.bin"  # «memoria permanente» del diario (ignorata da git)
 PONTE = Path(os.environ.get("FINTA_PONTE") or RADICE / "test" / "ponte_logica.exe")  # per provare una logica modificata
 PASSO_STORICO = 300
 MASCHERA = 0xFFFFFFFF
@@ -64,7 +65,8 @@ PROVA_NUMERI = {  # come firmware/banco.yaml
 PILA = 86  # batteria del termometro finto (%)
 CHAT = 12345  # chat «mia» della finta centralina (POST /finta/telegram usa questa se non se ne dà un'altra)
 AZIONI = ["niente", "stato", "aiuto", "accendi", "automatico", "spento", "temporanea", "manuale_t",
-          "non_ora", "fuori_limiti", "non_capito"]  # come termo::Azione
+          "non_ora", "fuori_limiti", "non_capito", "programmata", "annulla_programmata"]  # come termo::Azione
+NESSUNA = "2000-01-01 00:00:00"  # «Accensione programmata» vuota
 
 
 def decimali(passo: float) -> int:
@@ -110,6 +112,7 @@ class Centralina:
         self.modo = "Automatico"
         self.programma = PREDEFINITO
         self.fine_vacanza = "2026-01-01 00:00:00"
+        self.acc_dt, self.acc_t = NESSUNA, 21.0  # accensione programmata (salvata)
         self.casa, self.umid = 19.6, 54.0
         self.offline_fino = 0.0
         self.riavvio_a = 0.0
@@ -120,6 +123,8 @@ class Centralina:
         self.tg_inviati: list[str] = []   # messaggi «mandati a Telegram» (GET /finta/telegram)
         self.tg_n = 0
         self.tg_motivo = "è tornata la corrente"
+        self.diario_nuovo = True          # alla prima accensione: 400 giorni passati inventati
+        self.blocco_giorni, self.giorni_txt, self.oggi_txt, self.oggi_data = 0.0, "", "", None
         self._avvio()
         self._storico_finto()
         self.stati = self._tutti_gli_stati()
@@ -136,18 +141,25 @@ class Centralina:
         self.ponte(f"prog {self.programma}")
         self.ponte(f"fine {self._epoch_locale(self.fine_vacanza)}")
         self.ponte(f"modo {MODI.index(self.modo)}")
+        self.ponte(f"acc {self._epoch_locale(self.acc_dt)} {self.acc_t}")
         # notifiche: finte ma «configurate»; i messaggi si stampano invece di andare a Telegram
         self.ponte("tg_conf 1")
         self.ponte(f"tg_chat {CHAT}")
         self.ponte(f"tg_attive {int(self.tg_attive)}")
         self.ponte(f"tg_avvio {self.tg_motivo}")
         self.tg_motivo = "riavvio comandato o aggiornamento"
+        if self.diario_nuovo:
+            DIARIO.unlink(missing_ok=True)
+        self.ponte(f"diario_avvio {DIARIO}")
+        if self.diario_nuovo:
+            oggi = (datetime.now().date() - datetime(1970, 1, 1).date()).days
+            self.ponte(f"diario_finto {oggi} 400")
+            self.diario_nuovo = False
         self.rele = False                 # restore_mode: ALWAYS_OFF
         self.lettura, self.letta, self.lettura_ms = False, float("nan"), 0
         self.temp_pubblicata: float | None = None
         self.stato_txt, self.tmp_attiva = "", False
-        self.storico_txt = ""             # lo storico è in RAM: perso
-        self.acceso_oggi = 0
+        self.storico_txt = ""             # lo storico è in RAM: perso (il diario no)
         self.conta = 0
         self.regola()
 
@@ -190,25 +202,43 @@ class Centralina:
     def regola(self) -> None:
         valida, epoch = self.ora_logica()
         giorno = minuto = 0
+        data = -1
         if valida:
             d = datetime.fromtimestamp(epoch)
             giorno, minuto = d.weekday(), d.hour * 60 + d.minute
+            data = (d.date() - datetime(1970, 1, 1).date()).days
         t = "nan" if self.letta != self.letta else f"{self.letta:.6f}"
         r = self.ponte(f"passo {self.ora_ms()} {int(valida)} {giorno} {minuto} {epoch if valida else 0} "
-                       f"{int(self.lettura)} {t} {self.lettura_ms} {PILA}")
-        txt, tmp = r.rsplit(" ", 1)
+                       f"{int(self.lettura)} {t} {self.lettura_ms} {PILA} {data}")
+        txt, tmp, acc, man = r.rsplit(" ", 3)
         j = json.loads(txt)
         self.rele = bool(j["c"])
         self.tmp_attiva = tmp == "1"
         self.ultimo = j
-        if MODI.index(self.modo) == 3 and j["m"] == "auto":  # vacanza finita → Automatico (anche in memoria)
-            self.modo = "Automatico"
-            self.ponte("modo 0")
+        # la logica ha cambiato da sola: le entità seguono, come nel firmware
+        if acc == "1":  # accensione programmata: la sua temperatura diventa la Manuale
+            self.num["Manuale"] = float(man)
+        if acc != "0":  # fatta o saltata: non c'è più
+            self.acc_dt = NESSUNA
+            self.ponte("acc 0 nan")
+        modo = {"auto": "Automatico", "manuale": "Manuale", "spento": "Spento", "vacanza": "Vacanza"}[j["m"]]
+        if modo != self.modo:  # vacanza finita → Automatico, accensione programmata → Manuale
+            self.modo = modo  # solo l'entità: la logica è già lì (non è una scelta, il blocco resta)
         # come il firmware: Stato e Caldaia accesa escono a ogni passo della regolazione, non una volta al secondo
         if txt != self.stato_txt and hasattr(self, "stati"):
             self._subito("text_sensor/Stato", {"value": txt, "state": txt})
             self._subito("binary_sensor/Caldaia accesa", {"value": self.rele, "state": "ON" if self.rele else "OFF"})
         self.stato_txt = txt
+        # Oggi: ogni minuto (ciclo) e subito quando cambia il giorno, come il firmware
+        oggi = json.loads(self.ponte("oggi"))
+        if oggi["d"] != self.oggi_data:
+            self.oggi_data = oggi["d"]
+            self.aggiorna_oggi()
+
+    def aggiorna_oggi(self) -> None:
+        self.oggi_txt = self.ponte("oggi")
+        if hasattr(self, "stati"):
+            self._subito("text_sensor/Oggi", {"value": self.oggi_txt, "state": self.oggi_txt})
 
     def _subito(self, id_: str, v: dict) -> None:
         if self.stati.get(id_) != v:
@@ -238,8 +268,6 @@ class Centralina:
         valida, epoch = self.ora_logica()
         t = "nan" if guasto or self.temp_pubblicata is None else f"{self.temp_pubblicata:.2f}"
         self.storico_txt = self.ponte(f"storico {t} {'nan' if r is None else r} {int(self.rele)} {epoch if valida else 0}")
-        if self.rele:
-            self.acceso_oggi += PASSO_STORICO
 
     # ------------------------------------------------------------ entità come le pubblica ESPHome
     def _tutti_gli_stati(self) -> dict[str, dict]:
@@ -267,16 +295,21 @@ class Centralina:
         sensore("Segnale Wi-Fi", -63, 0, "dBm")
         sensore("In funzione da", int(time.monotonic() - self.boot), 0, "s")
         sensore("Memoria libera", 182000 + random.randint(-2000, 2000), 0, "B")
-        sensore("Caldaia accesa oggi", self.acceso_oggi, 0, "s")
         binario("binary_sensor", "Caldaia accesa", self.rele)
         testo("text_sensor", "Stato", self.stato_txt)
         testo("text_sensor", "Storico", self.storico_txt)
+        testo("text_sensor", "Oggi", self.oggi_txt)
+        testo("text_sensor", "Giorni", self.giorni_txt)
+        numero("Blocco giorni", self.blocco_giorni, 1)
         testo("text_sensor", "Indirizzo IP", "192.168.1.57")
         testo("text_sensor", "Rete Wi-Fi", "CasaMia")
         testo("text_sensor", "Versione", "2026.11.2 (finta centralina)")
         testo("select", "Modalità", self.modo)
         testo("text", "Programma", self.programma)
         testo("datetime", "Fine vacanza", self.fine_vacanza)
+        testo("datetime", "Accensione programmata", self.acc_dt)
+        numero("Temperatura programmata", self.acc_t, 0.5, "°C")
+        s["button/Annulla accensione programmata"] = {}
         for nome, v in NUMERI.items():
             numero(nome, self.num[nome], v[2], v[4])
         numero("Temporanea", self.ultimo.get("r") if self.tmp_attiva else None, 0.5)
@@ -356,6 +389,8 @@ class Centralina:
                         self.ponte(f"tg_esito 1 {self.millis()} 200")
                 if self.tg_comandi and self.tg_arrivo and not self.offline():  # come getUpdates
                     self.tg_comando(self.tg_arrivo.pop(0))
+                if self.conta % 60 == 0:  # come l'interval di 60 s del firmware
+                    self.aggiorna_oggi()
                 if time.monotonic() - ultimo_storico >= PASSO_STORICO:
                     ultimo_storico = time.monotonic()
                     self.punto_storico()
@@ -371,13 +406,27 @@ class Centralina:
         print(f"[Telegram ←] {msg['testo']}  ({r})", flush=True)
         if r in ("estraneo", "scaduto"):
             return
-        codice, t = r.split(" ")
+        codice, t, tra, alle, domani = r.split(" ")
         azione = AZIONI[int(codice)]
         if azione in ("accendi", "manuale_t") and t != "nan":
             self.num["Manuale"] = float(t)
             self.ponte(f"imp manuale {t}")
         if azione == "temporanea":
             self.ponte(f"tmp {t} {self.ora_ms()}")
+        if azione == "programmata":  # come la pagina: temperatura, poi l'ora (sull'orologio della logica)
+            valida, epoch = self.ora_logica()
+            if valida:
+                d = datetime.fromtimestamp(epoch)
+                m = int(self.ponte(f"minuti {tra} {alle} {domani} {d.hour * 60 + d.minute}"))
+                q = datetime.fromtimestamp(epoch + 60 * m)
+                if int(alle) >= 0:
+                    q = q.replace(hour=int(alle) // 60, minute=int(alle) % 60, second=0)
+                self.acc_t = self.num["Manuale"] if t == "nan" else float(t)
+                self.acc_dt = q.strftime("%Y-%m-%d %H:%M:%S")
+                self.ponte(f"acc {self._epoch_locale(self.acc_dt)} {self.acc_t}")
+        if azione == "annulla_programmata":
+            self.acc_dt = NESSUNA
+            self.ponte("acc 0 nan")
         nuovo = {"accendi": "Manuale", "automatico": "Automatico", "spento": "Spento"}.get(azione)
         if nuovo:
             self.modo = nuovo
@@ -410,6 +459,26 @@ class Centralina:
                     return 404
                 self.modo = arg["option"]
                 self.ponte(f"modo {MODI.index(self.modo)}")
+            elif dominio == "number" and azione == "set" and nome == "Blocco giorni":
+                try:  # risposta in «Giorni», pubblicata sempre (anche se uguale), come ESPHome
+                    v = int(float(arg.get("value", "")))
+                except ValueError:
+                    return 409
+                if not 0 <= v <= 4095:
+                    return 200
+                self.blocco_giorni, self.giorni_txt = float(v), self.ponte(f"giorni {v}")
+                for k, dati in (("number/Blocco giorni", {"value": str(v), "state": str(v)}),
+                                ("text_sensor/Giorni", {"value": self.giorni_txt, "state": self.giorni_txt})):
+                    self.stati[k] = dati
+                    self.invia("state", {"id": k, **dati})
+            elif dominio == "number" and azione == "set" and nome == "Temperatura programmata":
+                try:
+                    v = float(arg.get("value", ""))
+                except ValueError:
+                    return 409
+                if 5 <= v <= 30:
+                    self.acc_t = v
+                    self.ponte(f"acc {self._epoch_locale(self.acc_dt)} {v}")
             elif dominio == "number" and azione == "set" and (nome in NUMERI or nome == "Temporanea"
                                                               or (self.banco and nome in PROVA_NUMERI)):
                 try:
@@ -442,6 +511,15 @@ class Centralina:
                     return 409
                 self.fine_vacanza = datetime.fromtimestamp(e).strftime("%Y-%m-%d %H:%M:%S")
                 self.ponte(f"fine {e}")
+            elif dominio == "datetime" and nome == "Accensione programmata" and azione == "set":
+                e = self._epoch_locale(arg.get("value", ""))
+                if not e:
+                    return 409
+                self.acc_dt = datetime.fromtimestamp(e).strftime("%Y-%m-%d %H:%M:%S")
+                self.ponte(f"acc {e} {self.acc_t}")
+            elif dominio == "button" and nome == "Annulla accensione programmata" and azione == "press":
+                self.acc_dt = NESSUNA
+                self.ponte("acc 0 nan")
             elif dominio == "button" and nome == "Riprendi programma" and azione == "press":
                 self.ponte("annulla")
             elif dominio == "button" and nome == "Messaggio di prova Telegram" and azione == "press":

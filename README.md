@@ -19,16 +19,17 @@ tempo massimo, pila scarica), quando torna a posto, a fine vacanza e al riavvio,
 Mai a raffica: stesso avviso al massimo ogni 30 minuti, non più di 6 messaggi all'ora.
 
 **Comandi da Telegram**: dalla stessa chat, anche fuori casa, con i pulsanti sotto la chat o scrivendo
-«accendi», «accendi 21», «auto», «spento», «21,5» (in Automatico vale un'ora), «stato». Risponde con lo
+«accendi», «accendi 21», «auto», «spento», «21,5» (in Automatico vale un'ora), «tra 1 ora 23» o
+«alle 18:30 22» (più tardi passa a Manuale; «annulla» la toglie), «stato». Risponde con lo
 stato vero (per esempio «caldaia spenta: termometro muto»). Le sicurezze restano tutte valide; una domanda
 («è acceso?») non comanda mai; accetta solo la tua chat; un comando arrivato dopo più di 5 minuti non
 viene eseguito.
 
 ## La pagina
 
-Cinque schede: **Casa** (quadrante, − / + per un'ora, modalità), **Programma** (giorno per giorno, tre
-livelli Giorno / Ridotta / Notte, «Copia su…»), **Grafico** (ultime 6–24 ore), **Vacanza**,
-**Impostazioni** con diagnosi.
+Cinque schede: **Casa** (quadrante, − / + per un'ora, modalità, «Accendi più tardi…»), **Programma** (giorno per giorno, tre
+livelli Giorno / Ridotta / Notte, «Copia su…»), **Analisi** (oggi, ultime 6–24 ore, storico giornaliero
+per settimana / mese / anno, file CSV da scaricare), **Vacanza**, **Impostazioni** con diagnosi.
 
 Per provarla senza hardware, con dati simulati, apri `web/anteprima.html` tramite un piccolo server:
 
@@ -105,9 +106,17 @@ Con il firmware normale, relè ancora scollegato dalla caldaia, guardando la pag
 - [ ] memoria libera mentre parte un messaggio (l'HTTPS chiede ~40 KB): non deve scendere sotto ~30 KB
 - [ ] comandi da Telegram: «accendi 21», «auto», «spento», un numero, «stato» → risposta in ~20 s e pagina
       aggiornata; scrivere al bot da un altro account → nessuna risposta, «Messaggi da sconosciuti» sale
+- [ ] accensione programmata: «tra 10 minuti 22» da Telegram e «Accendi più tardi…» dalla pagina → l'ora
+      in pagina e nella risposta è quella giusta (ora locale); all'ora passa a Manuale e arriva l'avviso;
+      programmarne una e staccare la corrente per 40 minuti → alla riaccensione «saltata», resta com'era
 - [ ] relè in «safe mode» (la modalità di recupero dopo 10 avvii falliti): col firmware di banco premere
       «Prova safe mode» con la caldaia accesa → col tester il relè deve aprirsi e restare aperto;
       dopo 5 minuti riparte da solo
+- [ ] scheda Analisi sulla centralina vera: Settimana / Mese / Anno si riempiono (i blocchi di giorni
+      arrivano uno alla volta), «Scarica dati (CSV)» si apre con Excel con accenti e virgole giuste
+- [ ] diario dopo mezzanotte: il giorno appena chiuso compare nello Storico; staccare la corrente
+      subito dopo mezzanotte e riaccendere → il giorno c'è ancora; staccarla a metà giornata → si
+      perdono al massimo gli ultimi 15 minuti
 - [ ] 24–48 ore vicino alla caldaia, ancora scollegata: grafico, memoria libera e «blocco più grande»
       stabili (non devono calare giorno dopo giorno), segnali stabili,
       riepilogo Telegram alle 21

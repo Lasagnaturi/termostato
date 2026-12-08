@@ -5,6 +5,7 @@
 //
 //   .\strumenti.ps1 stress
 #include "../firmware/termostato_logica.h"
+#include "memoria_finta.h"
 
 #include <cstdio>
 #include <cstring>
@@ -62,6 +63,12 @@ static void stress_regolazione(long giorni) {
   Storico st;
   // notifiche: Telegram che a volte sbaglia o non risponde, Wi-Fi che a volte manca
   Notifiche nt;
+  // diario: memoria permanente finta; ogni tanto la centralina si riavvia (nuovo Diario, stessa memoria)
+  MemoriaFinta mem;
+  Diario dia;
+  dia.avvio(mem);
+  long riavvii = 0, acc_fatte = 0, acc_saltate = 0;
+  int32_t data_max = -1;
   nt.configurate = true;
   nt.avvio("prova");
   float pila = 100;
@@ -114,6 +121,11 @@ static void stress_regolazione(long giorni) {
     } else if (e < 0.0011) {
       Programma p;
       if (leggi_programma(programma_casuale(), p)) t.prog = p;
+    } else if (e < 0.0012) {  // accensione programmata: anche già passata o con ore impossibili
+      double q = caso();
+      t.programma_accensione(q < 0.05 ? intero(0, 2000000000) : epoch + intero(-7200, 86400), passi(5, 30, 0.5f));
+    } else if (e < 0.00125) {
+      t.annulla_accensione();
     }
 
     // --- un passo della logica, come nel firmware
@@ -124,12 +136,16 @@ static void stress_regolazione(long giorni) {
       in.epoch = epoch;
       in.giorno = static_cast<int>((epoch / 86400 + 3) % 7);  // 1/1/1970 era giovedì
       in.minuto = static_cast<int>(epoch % 86400 / 60);
+      in.data = static_cast<int32_t>(epoch / 86400);
+      if (in.data > data_max) data_max = in.data;
     }
     in.lettura = lettura;
     in.temperatura = letta;
     in.lettura_ms = letta_ms;
     Modo modo_prima = t.modo();
     bool bloccato_prima = t.bloccato();
+    int64_t acc_prima = t.accensione_quando();
+    float acc_t = t.accensione_t();
     Uscita u = t.passo(in);
 
     // --- regole di sicurezza
@@ -149,6 +165,17 @@ static void stress_regolazione(long giorni) {
     REGOLA(!(u.fonte == Fonte::TEMPORANEA && t.modo() != Modo::AUTOMATICO), "temporanea fuori da Automatico");
     REGOLA(!(u.fonte == Fonte::RISERVA && in.orologio), "riserva con l'ora valida");
     REGOLA(!(t.modo() == Modo::VACANZA && in.orologio && epoch >= t.fine_vacanza()), "vacanza oltre la fine");
+    // accensione programmata: all'ora giusta, una volta, mai senza ora, mai a sbloccare il tempo massimo
+    REGOLA(!(u.accensione && (!in.orologio || !acc_prima || epoch < acc_prima)), "accensione programmata fuori tempo");
+    REGOLA(!(acc_prima && in.orologio && epoch >= acc_prima && (!u.accensione || t.accensione_quando())),
+           "accensione programmata non decisa all'ora");
+    REGOLA(!(u.accensione == 1 && (t.modo() != Modo::MANUALE || t.imp.manuale != acc_t || epoch - acc_prima > ACCENSIONE_RITARDO_S)),
+           "accensione programmata sbagliata");
+    REGOLA(!(u.accensione == 1 && bloccato_prima), "accensione programmata ha sbloccato il tempo massimo");
+    REGOLA(!(u.accensione == -1 && epoch - acc_prima <= ACCENSIONE_RITARDO_S), "accensione programmata saltata a torto");
+    REGOLA(!(t.accensione_quando() && (t.accensione_quando() < EPOCH_MIN || t.accensione_quando() >= EPOCH_MAX)),
+           "accensione programmata con un'ora impossibile");
+    acc_fatte += u.accensione == 1, acc_saltate += u.accensione < 0;
     if (u.rele && !rele_prima) acceso_da = ms;
     if (u.rele && t.imp.max_acceso_h > 0)
       REGOLA(ms - acceso_da < static_cast<uint32_t>(t.imp.max_acceso_h * 3600000.0f), "oltre il tempo massimo");
@@ -163,10 +190,33 @@ static void stress_regolazione(long giorni) {
       REGOLA(s.size() - pv - 1 == static_cast<size_t>(st.punti()) * 4 && st.punti() <= Storico::N, "Storico di lunghezza errata");
     }
 
+    // --- diario: riavvio ogni tanto; regole sul giorno in corso e sui giorni salvati
+    if (caso() < 0.00003) dia = Diario{}, dia.avvio(mem), riavvii++;
+    {
+      const Parziale &o = dia.oggi();
+      REGOLA(o.acceso_ms <= o.contato_ms && o.contato_ms <= 86400000UL + 2000UL * PASSO_MS + 600000UL, "giornata più lunga di un giorno");  // + ora mancante
+      REGOLA(o.data <= data_max && (o.t_min == T_NESSUNA || o.t_min <= o.t_max), "giornata in corso incoerente");
+      if (passo % 8640 == 0) {
+        for (auto &kv : mem.blocchi) {
+          const Blocco &b = kv.second;
+          REGOLA(b.firma == Diario::FIRMA_BLOCCO && static_cast<int>(b.indice % Diario::POSTI) == kv.first, "blocco nel posto sbagliato");
+          for (int k = 0; k < GIORNI_BLOCCO; k++) {
+            const Giornata &g = b.g[k];
+            if (!g.data) continue;
+            REGOLA(g.data == b.indice * GIORNI_BLOCCO + k, "giorno nel posto sbagliato");
+            REGOLA(g.data <= data_max && g.acceso_min <= 1440, "giorno impossibile");
+            REGOLA(g.t_min == T_NESSUNA || (g.t_min <= g.t_med && g.t_med <= g.t_max), "media fuori da minima e massima");
+          }
+        }
+        if (o.data > 0) REGOLA(dia.testo_blocco(static_cast<uint32_t>(o.data) / 32).size() == std::to_string(o.data / 32).size() + 1 + 32 * 9, "testo del blocco errato");
+      }
+    }
+
     // --- notifiche (dopo la regolazione, come nel firmware)
     pila = caso() < 0.00002 ? 100.0f : pila - 0.0001f;
     if (caso() < 0.00005) nt.imposta_attive(!nt.attive());
-    nt.passo(t, u, in, modo_prima, pila);
+    dia.passo(in, u);
+    nt.passo(t, u, in, modo_prima, pila, dia);
     bool muto_ora = u.guasto == Guasto::MUTO && lettura;
     if (muto_ora && !muto_on) muto_da = ms, muto_avvisato = false;
     muto_on = muto_ora;
@@ -232,6 +282,12 @@ static void stress_regolazione(long giorni) {
     }
     REGOLA(nt.in_coda() == 0, "coda delle notifiche bloccata");
   }
+  int giorni_salvati = 0;
+  for (auto &kv : mem.blocchi)
+    for (auto &g : kv.second.g) giorni_salvati += g.data != 0;
+  std::printf("accensioni programmate: %ld fatte, %ld saltate\n", acc_fatte, acc_saltate);
+  std::printf("diario: %d giorni salvati, %ld riavvii, %d scritture di blocchi, %d della giornata in corso\n",
+              giorni_salvati, riavvii, mem.scritture_blocco, mem.scritture_parz);
   std::printf("notifiche: %ld avvisi decisi (%.1f al giorno), %ld inviati, %ld senza risposta\n", messi,
               static_cast<double>(messi) / giorni, inviati, ignorati);
 }
@@ -281,7 +337,9 @@ static void stress_programma(long prove) {
 // ------------------------------------------------------------------ comandi da Telegram
 static void stress_comandi(long prove) {
   static const char *pezzi[] = {"accendi", "spegni", "auto", "stato", "21", "21,5", "35", "?", " ", "🔥", "è",
-                                "°C", "manuale", "a", ",", ".", "/start", "@bot", "gradi", "\n", "\xff", "\xc3", "non", "temperatura", "no"};
+                                "°C", "manuale", "a", ",", ".", "/start", "@bot", "gradi", "\n", "\xff", "\xc3", "non", "temperatura", "no",
+                                "tra", "fra", "alle", "1", "18:30", "7.15", "ora", "ore", "minuti", "mezz'ora", "un'ora",
+                                "e", "mezza", "domani", "annulla", "h", "25", "0"};
   long per_azione[16] = {};
   long passo = 0;
   for (; passo < prove; passo++) {
@@ -294,15 +352,26 @@ static void stress_comandi(long prove) {
     Modo m = static_cast<Modo>(intero(0, 3));
     Comando c = capisci(s, m);
     int a = static_cast<int>(c.a);
-    REGOLA(a >= 1 && a <= static_cast<int>(Azione::NON_CAPITO), "azione non valida");
+    REGOLA(a >= 1 && a <= static_cast<int>(Azione::ANNULLA_PROGRAMMATA), "azione non valida");
     per_azione[a]++;
-    bool con_t = c.a == Azione::ACCENDI || c.a == Azione::TEMPORANEA || c.a == Azione::MANUALE_T;
+    bool con_t = c.a == Azione::ACCENDI || c.a == Azione::TEMPORANEA || c.a == Azione::MANUALE_T ||
+                 c.a == Azione::PROGRAMMATA;
+    if (c.a == Azione::PROGRAMMATA) {
+      REGOLA((c.tra >= 0) != (c.alle >= 0), "accensione programmata senza ora o con due");
+      REGOLA(c.tra < 0 || (c.tra >= 1 && c.tra <= ACCENSIONE_MAX_MIN && !c.domani), "«tra» fuori limiti");
+      REGOLA(c.alle < 1440, "«alle» impossibile");
+      int mm = minuti_a(c, intero(0, 1439));
+      REGOLA(mm >= 1 && mm <= 2 * 1440, "accensione oltre due giorni");
+    } else {
+      REGOLA(c.tra < 0 && c.alle < 0, "ora in un comando che non programma");
+    }
     if (con_t && !std::isnan(c.t))
       REGOLA(c.t >= T_COMANDO_MIN && c.t <= T_COMANDO_MAX && c.t * 2 == std::round(c.t * 2), "temperatura fuori limiti");
     if (c.a == Azione::TEMPORANEA) REGOLA(m == Modo::AUTOMATICO, "temporanea fuori da Automatico");
     if (s.find('?') != std::string::npos) REGOLA(c.a == Azione::STATO, "una domanda ha comandato");
     bool cambia = c.a == Azione::ACCENDI || c.a == Azione::SPENTO || c.a == Azione::AUTOMATICO ||
-                  c.a == Azione::TEMPORANEA || c.a == Azione::MANUALE_T;
+                  c.a == Azione::TEMPORANEA || c.a == Azione::MANUALE_T || c.a == Azione::PROGRAMMATA ||
+                  c.a == Azione::ANNULLA_PROGRAMMATA;
     if (cambia) {  // nessuna parola di negazione (parola intera) in un messaggio che comanda
       std::string m;
       for (char ch : s) m += (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
@@ -322,9 +391,9 @@ static void stress_comandi(long prove) {
     std::string r = risposta(c, t, u, NAN);
     REGOLA(!r.empty() && r.size() < 600, "risposta vuota o troppo lunga");
   }
-  std::printf("comandi: %ld messaggi casuali, %ld accendi, %ld spento, %ld non capiti\n", prove,
+  std::printf("comandi: %ld messaggi casuali, %ld accendi, %ld spento, %ld programmate, %ld non capiti\n", prove,
               per_azione[static_cast<int>(Azione::ACCENDI)], per_azione[static_cast<int>(Azione::SPENTO)],
-              per_azione[static_cast<int>(Azione::NON_CAPITO)]);
+              per_azione[static_cast<int>(Azione::PROGRAMMATA)], per_azione[static_cast<int>(Azione::NON_CAPITO)]);
 }
 
 int main() {

@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date
 
 PREDEFINITO = (
     "0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|0000N0630G0830R1730G2230N|"
@@ -143,6 +144,14 @@ class Centralina:
     def fine_vacanza(self, v: str) -> int:
         return self._post("datetime", "Fine vacanza", "set", value=v)
 
+    def accensione(self, v: str) -> int:
+        return self._post("datetime", "Accensione programmata", "set", value=v)
+
+    def programmata(self) -> str:
+        """Ora dell'accensione programmata ("" = nessuna: 1/1/2000)."""
+        v = self.val("datetime/Accensione programmata") or ""
+        return "" if v.startswith("2000-") else v
+
     def attendi(self, cond, limite: float) -> tuple[bool, float]:
         t0 = time.time()
         while time.time() - t0 < limite:
@@ -236,6 +245,7 @@ def programma(c: Centralina) -> None:
     prepara(c, vel=60, ora="2026-12-07 06:28", temp=19, modo="Automatico")  # lunedì
     E.verifica("lunedì 06:28 → Notte", c.attendi(lambda: c.stato().get("l") == "N", 4)[0], c.orologio())
     ok, _ = c.attendi(lambda: c.stato().get("l") == "G", 10)
+    c.attendi(lambda: c.orologio()[11:16] >= "06:30", 2)  # «Prova orologio» esce una volta al secondo
     ora = c.orologio()
     E.verifica("lunedì alle 06:30 passa a Giorno (20,5 °C)", ok and ora[11:16] >= "06:30" and c.stato().get("r") == 20.5,
                f"alle {ora[11:16]}")
@@ -247,6 +257,7 @@ def programma(c: Centralina) -> None:
         E.verifica(testo, c.attendi(lambda: c.stato().get("l") == livello, 4)[0], c.orologio())
     c.testo("Prova ora", "2026-12-11 22:28")  # venerdì
     ok, _ = c.attendi(lambda: c.stato().get("l") == "N", 10)
+    c.attendi(lambda: c.orologio()[11:16] >= "22:30", 2)
     E.verifica("venerdì alle 22:30 passa a Notte", ok and c.orologio()[11:16] >= "22:30", c.orologio()[11:16])
 
     # ora legale: 28/3/2027 alle 02:00 le lancette vanno alle 03:00
@@ -368,6 +379,20 @@ def tempo_massimo(c: Centralina) -> None:
     c.modalita("Manuale")
     E.verifica("scegliendo di nuovo la modalità si sblocca e riparte",
                c.attendi(lambda: c.stato().get("g") == "" and c.stato().get("c") == 1, 4)[0])
+    # un cambio di modalità fatto dalla centralina (fine vacanza) non è una scelta: il blocco resta
+    c.imposta("Prova velocità", 600)
+    c.testo("Prova ora", "2026-12-07 10:00")
+    c.fine_vacanza("2026-12-07 11:30:00")
+    c.modalita("Vacanza")
+    c.imposta("Prova temperatura", 5)
+    ok, _ = c.attendi(lambda: c.stato().get("m") == "vacanza" and c.stato().get("g") == "maxon", 20)
+    E.verifica("bloccata anche in Vacanza", ok)
+    ok, _ = c.attendi(lambda: c.stato().get("m") == "auto", 20)
+    time.sleep(2)
+    E.verifica("finita la vacanza da sola resta bloccata (Automatico, caldaia spenta)",
+               ok and c.stato().get("g") == "maxon" and c.stato().get("c") == 0, c.orologio()[11:16])
+    c.modalita("Automatico")
+    E.verifica("…e si sblocca scegliendo la modalità", c.attendi(lambda: c.stato().get("g") == "", 4)[0])
     c.imposta("Tempo massimo acceso", STANDARD["Tempo massimo acceso"])
 
 
@@ -391,6 +416,54 @@ def vacanza(c: Centralina) -> None:
     E.verifica("senza ora la vacanza continua (non si sa se è finita)", c.stato().get("m") == "vacanza")
     c.interruttore("Prova senza ora", False)
     E.verifica("tornata l'ora (ormai passate le 10:03) finisce", c.attendi(lambda: c.stato().get("m") == "auto", 4)[0])
+
+
+def accensione(c: Centralina) -> None:
+    """Accensione programmata: all'ora passa a Manuale; in ritardo si salta; si annulla."""
+    prepara(c, vel=60, ora="2026-12-07 10:00", temp=18, modo="Spento")
+    c.imposta("Temperatura programmata", 22)
+    c.accensione("2026-12-07 10:03:00")
+    ok, _ = c.attendi(lambda: c.programmata() == "2026-12-07 10:03:00", 4)
+    E.verifica("programmata alle 10:03 (Spento, caldaia spenta)", ok and c.stato().get("c") == 0)
+    prima = ultimo_avviso(c)
+    ok, _ = c.attendi(lambda: c.val("select/Modalità") == "Manuale", 12)
+    E.verifica("alle 10:03 passa a Manuale", ok, f"alle {c.orologio()[11:16]}")
+    ok, _ = c.attendi(lambda: c.numero("Manuale") == 22 and c.stato().get("r") == 22.0 and c.stato().get("c") == 1, 15)
+    E.verifica("…a 22 °C (salvata come Manuale), caldaia accesa a 18 °C", ok)
+    E.verifica("…e l'accensione programmata non c'è più", c.attendi(lambda: c.programmata() == "", 4)[0],
+               c.val("datetime/Accensione programmata") or "")
+    avviso(c, prima, "Accensione programmata: Manuale 22", "«accensione programmata»")
+
+    c.imposta("Manuale", STANDARD["Manuale"])
+    c.modalita("Spento")
+    c.testo("Prova ora", "2026-12-07 10:00")
+    c.accensione("2026-12-07 10:03:00")
+    c.attendi(lambda: c.programmata() == "2026-12-07 10:03:00", 4)
+    c.interruttore("Prova senza ora", True)
+    c.imposta("Prova velocità", 600)
+    time.sleep(5)  # 50 minuti senza ora: l'accensione resta in attesa
+    E.verifica("senza ora non scatta (resta in attesa)",
+               c.val("select/Modalità") == "Spento" and c.programmata() == "2026-12-07 10:03:00")
+    prima = ultimo_avviso(c)
+    c.imposta("Prova velocità", 60)
+    c.interruttore("Prova senza ora", False)
+    ok, _ = c.attendi(lambda: c.programmata() == "", 6)
+    E.verifica("tornata l'ora con più di 30 minuti di ritardo → saltata, resta Spento",
+               ok and c.val("select/Modalità") == "Spento", c.orologio()[11:16])
+    avviso(c, prima, "saltata", "«accensione saltata»")
+
+    c.testo("Prova ora", "2026-12-07 10:00")
+    c.accensione("2026-12-07 10:02:00")
+    c.attendi(lambda: c.programmata() != "", 4)
+    c.premi("Annulla accensione programmata")
+    E.verifica("«Annulla accensione programmata» la toglie", c.attendi(lambda: c.programmata() == "", 4)[0])
+    time.sleep(4)
+    E.verifica("…e alle 10:02 non succede nulla", c.val("select/Modalità") == "Spento", c.orologio()[11:16])
+    c.accensione("2027-10-31 12:00:00")  # dopo il ritorno all'ora solare: si rilegge uguale
+    E.verifica("data e ora rilette uguali (ora solare)",
+               c.attendi(lambda: c.programmata() == "2027-10-31 12:00:00", 4)[0], c.programmata())
+    c.premi("Annulla accensione programmata")
+    c.attendi(lambda: c.programmata() == "", 4)
 
 
 def senza_ora(c: Centralina) -> None:
@@ -485,6 +558,19 @@ def telegram(c: Centralina) -> None:
     r = scrivi("accendi 40")
     E.verifica("«accendi 40» → fuori limiti, non cambia nulla",
                c.val("select/Modalità") == "Spento" and "da 5 a 30" in r)
+    c.testo("Prova ora", "2026-12-07 10:00")
+    c.attendi(lambda: c.orologio().startswith("2026-12-07 10:0"), 4)
+    r = scrivi("tra 1 ora metti 23 gradi")
+    E.verifica("«tra 1 ora metti 23 gradi» → accensione alle 11:00 a 23 °C",
+               c.programmata().startswith("2026-12-07 11:0") and c.numero("Temperatura programmata") == 23
+               and c.val("select/Modalità") == "Spento", c.programmata())
+    E.verifica("…e la risposta dice ora e temperatura", "Alle 11:0" in r and "Manuale 23,0 °C" in r, r.split("\n")[0])
+    r = scrivi("annulla")
+    E.verifica("«annulla» → tolta", c.programmata() == "" and "nessuna accensione programmata" in r)
+    r = scrivi("domani alle 6:30 21,5")
+    E.verifica("«domani alle 6:30 21,5» → 8/12 alle 06:30",
+               c.programmata() == "2026-12-08 06:30:00" and c.numero("Temperatura programmata") == 21.5, c.programmata())
+    scrivi("annulla")
     c.imposta("Manuale", STANDARD["Manuale"])
 
 
@@ -515,9 +601,50 @@ def riavvio(c: Centralina) -> None:
     c.imposta("Giorno", STANDARD["Giorno"])
 
 
+def giorni_blocco(txt: str) -> tuple[int, list]:
+    """Decodifica il text_sensor Giorni (come la pagina e Diario::testo_blocco)."""
+    a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    idx, corpo = txt.split(";", 1)
+    out = []
+    for k in range(32):
+        v = 0
+        for ch in corpo[9 * k:9 * k + 9]:
+            v = v * 64 + a.index(ch)
+        v >>= 3
+        t = (lambda x: None if x == 1023 else (x - 100) / 10)
+        m = v >> 40
+        out.append(None if m == 2047 else {"m": m, "n": (v >> 30) & 1023, "lo": t((v >> 20) & 1023),
+                                            "hi": t((v >> 10) & 1023), "me": t(v & 1023)})
+    return int(idx), out
+
+
+def analisi(c: Centralina) -> None:
+    """Diario: a mezzanotte il giorno si chiude e si legge dal blocco (catena vera fino alla decodifica)."""
+    oggi = lambda: json.loads(c.val("text_sensor/Oggi") or "{}")
+    giorno = (date(2027, 1, 18) - date(1970, 1, 1)).days  # lunedì
+    prepara(c, vel=60, ora="2027-01-18 23:56", temp=18)
+    ok, _ = c.attendi(lambda: oggi().get("d") == giorno, 6)
+    E.verifica("«Oggi» passa subito al giorno dell'orologio", ok, str(oggi().get("d")))
+    E.verifica("caldaia accesa a 18 °C", caldaia(c, True)[0])
+    ok, _ = c.attendi(lambda: oggi().get("d") == giorno + 1, 15)
+    E.verifica("a mezzanotte «Oggi» passa al giorno dopo", ok, c.orologio())
+    idx = giorno // 32
+    c.imposta("Blocco giorni", idx)
+    ok, _ = c.attendi(lambda: (c.val("text_sensor/Giorni") or "").startswith(f"{idx};"), 6)
+    E.verifica("«Blocco giorni» → risposta in «Giorni» con lo stesso indice", ok, (c.val("text_sensor/Giorni") or "")[:12])
+    if not ok:
+        return
+    _, g = giorni_blocco(c.val("text_sensor/Giorni"))
+    r = g[giorno % 32]
+    E.verifica("il 18/1 salvato: caldaia accesa 2–5 min, almeno un'accensione, 18,0 °C",
+               r is not None and 2 <= r["m"] <= 5 and r["n"] >= 1 and r["lo"] == 18.0 and r["me"] == 18.0, str(r))
+    E.verifica("un giorno mai visto (23/1) risulta assente", g[(giorno + 5) % 32] is None)
+    E.verifica("«Oggi» ha ieri = minuti del 18/1", r is not None and oggi().get("i") == r["m"], str(oggi()))
+
+
 SCENARI = {"isteresi": isteresi, "telegram": telegram, "programma": programma, "temporanea": temporanea, "muto": muto,
            "fuori_scala": fuori_scala, "tempo_massimo": tempo_massimo, "vacanza": vacanza,
-           "senza_ora": senza_ora, "wifi": wifi, "riavvio": riavvio}
+           "accensione": accensione, "senza_ora": senza_ora, "analisi": analisi, "wifi": wifi, "riavvio": riavvio}
 
 
 # ------------------------------------------------------------------ main
@@ -591,6 +718,8 @@ def main() -> int:
             c.testo("Programma", prog0)
         if vac0:
             c.fine_vacanza(vac0)
+        if c.programmata():
+            c.premi("Annulla accensione programmata")
         if modo0:
             c.modalita(modo0)
         c.fine = True

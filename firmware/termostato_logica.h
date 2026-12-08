@@ -18,6 +18,10 @@ constexpr int MAX_FASCE = 6;
 constexpr uint32_t TEMPORANEA_MS = 3600000UL;  // − / + in Automatico valgono 1 ora
 constexpr float T_MIN = -5.0f;                 // fuori da questo intervallo il dato non è credibile
 constexpr float T_MAX = 45.0f;
+// Accensione programmata: un'ora fuori da questo intervallo = nessuna (es. datetime mai impostato)
+constexpr int64_t EPOCH_MIN = 1704067200;   // 1/1/2024
+constexpr int64_t EPOCH_MAX = 4102444800LL; // 1/1/2100
+constexpr int64_t ACCENSIONE_RITARDO_S = 30 * 60;  // arrivata dopo più di 30 min (spenta, senza ora) → saltata
 
 enum class Modo : uint8_t { AUTOMATICO, MANUALE, SPENTO, VACANZA };
 enum class Fonte : uint8_t { NESSUNA, PROGRAMMA, TEMPORANEA, MANUALE, VACANZA, RISERVA };
@@ -122,6 +126,7 @@ struct Ingressi {
   int giorno = 0;       // 0 = lunedì
   int minuto = 0;       // minuto del giorno
   int64_t epoch = 0;    // secondi, solo se orologio valido
+  int32_t data = -1;    // data locale in giorni dal 1/1/1970 (giorni_civili), solo se orologio valido
   bool lettura = false; // almeno un dato dal termometro dall'avvio
   float temperatura = NAN;
   uint32_t lettura_ms = 0;  // millis() dell'ultimo dato
@@ -134,6 +139,8 @@ struct Uscita {
   char livello = 0;       // solo con Fonte::PROGRAMMA
   Guasto guasto = Guasto::NESSUNO;
   uint32_t temporanea_resta_s = 0;
+  int8_t accensione = 0;  // accensione programmata in questo passo: 1 fatta, -1 saltata (troppo tardi),
+                          // -2 saltata (bloccata dal tempo massimo)
 };
 
 class Termostato {
@@ -163,6 +170,28 @@ class Termostato {
   }
   void annulla_temporanea() { tmp_ = false; }
 
+  // Accensione programmata: all'ora `quando` (epoch, stesso orologio di Ingressi::epoch) passa a
+  // Manuale a `t`, come se la si scegliesse dalla pagina. Una sola alla volta (la nuova sostituisce).
+  // quando fuori da 2024…2100 = nessuna. Senza ora valida non scatta; con più di 30 minuti di
+  // ritardo si salta; con il blocco del tempo massimo si salta (non sblocca da sola).
+  void programma_accensione(int64_t quando, float t) {
+    acc_quando_ = quando >= EPOCH_MIN && quando < EPOCH_MAX ? quando : 0;
+    if (!std::isnan(t)) acc_t_ = t < 5.0f ? 5.0f : t > 30.0f ? 30.0f : t;
+  }
+  void annulla_accensione() { acc_quando_ = 0; }
+  int64_t accensione_quando() const { return acc_quando_; }  // 0 = nessuna
+  float accensione_t() const { return acc_t_; }
+  // Ultimo orologio visto da passo(): adesso (0 = senza ora), data e ora locale di un epoch.
+  int64_t adesso() const { return adesso_; }
+  int32_t oggi() const { return oggi_; }
+  bool ora_locale(int64_t epoch, int32_t &data, int &minuto) const {
+    if (!adesso_ || oggi_ < 0) return false;
+    int64_t l = epoch + fuso_s_;
+    data = static_cast<int32_t>(l >= 0 ? l / 86400 : (l - 86399) / 86400);
+    minuto = static_cast<int>((l - static_cast<int64_t>(data) * 86400) / 60);
+    return true;
+  }
+
   // Da chiamare a intervalli regolari (es. ogni 10 s) e a ogni nuovo dato.
   Uscita passo(const Ingressi &in) {
     Uscita u;
@@ -177,6 +206,24 @@ class Termostato {
     // 2. scadenze
     if (tmp_ && static_cast<uint32_t>(in.ora_ms - tmp_da_) >= TEMPORANEA_MS) tmp_ = false;
     if (modo_ == Modo::VACANZA && in.orologio && in.epoch >= vac_fine_) modo_ = Modo::AUTOMATICO;
+    adesso_ = in.orologio ? in.epoch : 0;
+    if (in.orologio && in.data >= 0) {  // scarto ora locale − epoch, a quarti d'ora (i secondi non ci sono)
+      int64_t d = static_cast<int64_t>(in.data) * 86400 + in.minuto * 60 - in.epoch;
+      fuso_s_ = (d >= 0 ? (d + 450) / 900 : -((-d + 450) / 900)) * 900;
+      oggi_ = in.data;
+    }
+    if (acc_quando_ && in.orologio && in.epoch >= acc_quando_) {
+      if (blocco_) {
+        u.accensione = -2;
+      } else if (in.epoch - acc_quando_ > ACCENSIONE_RITARDO_S) {
+        u.accensione = -1;
+      } else {
+        imp.manuale = acc_t_;
+        imposta_modo(Modo::MANUALE);
+        u.accensione = 1;
+      }
+      acc_quando_ = 0;
+    }
 
     // 3. temperatura richiesta
     switch (modo_) {
@@ -241,6 +288,10 @@ class Termostato {
   bool rele_ = false;
   uint32_t acceso_da_ = 0;
   bool blocco_ = false;
+  int64_t acc_quando_ = 0;
+  float acc_t_ = 20.0f;
+  int64_t adesso_ = 0, fuso_s_ = 0;
+  int32_t oggi_ = -1;
 };
 
 // ---------------------------------------------------------------- testi per la pagina
@@ -336,6 +387,248 @@ class Storico {
   int64_t epoch_ = 0;
 };
 
+// ---------------------------------------------------------------- diario (un riassunto al giorno)
+// Per la scheda Analisi e il riepilogo serale: ore di caldaia accesa, accensioni, minima, massima e
+// media (pesata sul tempo) di ogni giorno. Salvato nella memoria permanente della centralina:
+//   - giorni chiusi a blocchi di 32 (uno scritto a mezzanotte), POSTI blocchi a giro ≈ 10 anni;
+//     il blocco di un giorno sta nel posto (data / 32) % POSTI, la data è dentro ogni giorno;
+//   - la giornata in corso (Parziale) ogni 15 minuti: un riavvio perde al massimo 15 minuti.
+// Il firmware fornisce la memoria (interfaccia Memoria); le prove usano una memoria finta.
+
+// Giorni dal 1/1/1970 della data (locale) anno-mese-giorno (H. Hinnant, days_from_civil).
+inline int32_t giorni_civili(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + static_cast<int32_t>(doe) - 719468;
+}
+
+constexpr int16_t T_NESSUNA = INT16_MIN;  // nessuna temperatura valida quel giorno
+
+struct Giornata {  // 12 byte
+  uint16_t data = 0;        // giorni dal 1/1/1970; 0 = vuoto
+  uint16_t acceso_min = 0;  // minuti di caldaia accesa
+  uint16_t accensioni = 0;
+  int16_t t_min = T_NESSUNA, t_max = T_NESSUNA, t_med = T_NESSUNA;  // decimi di °C
+};
+static_assert(sizeof(Giornata) == 12, "formato salvato: non cambiare senza cambiare FIRMA_BLOCCO");
+
+constexpr int GIORNI_BLOCCO = 32;
+struct Blocco {
+  uint32_t firma = 0;   // FIRMA_BLOCCO = formato riconosciuto (altrimenti blocco vuoto)
+  uint32_t indice = 0;  // data / 32 del primo giorno
+  Giornata g[GIORNI_BLOCCO];
+};
+static_assert(sizeof(Blocco) == 8 + 12 * GIORNI_BLOCCO, "formato salvato");
+
+struct Parziale {     // giornata in corso
+  uint32_t firma = 0;
+  int32_t data = -1;      // -1 = ancora senza ora (la data si saprà)
+  int32_t primo = -1;     // primo giorno mai registrato (per scaricare tutto)
+  uint32_t acceso_ms = 0;
+  uint32_t contato_ms = 0;  // tempo contato oggi
+  uint32_t peso_ms = 0;     // tempo con temperatura valida
+  float somma = 0;          // °C · minuti (float basta: < 1440 · 50)
+  uint16_t accensioni = 0;
+  int16_t dalle = 0;        // minuto da cui si conta (0 = da mezzanotte)
+  int16_t t_min = T_NESSUNA, t_max = T_NESSUNA;
+};
+static_assert(sizeof(Parziale) == 36, "formato salvato: non cambiare senza cambiare FIRMA_PARZIALE");
+
+class Memoria {
+ public:
+  virtual bool leggi_blocco(int posto, Blocco &b) = 0;
+  virtual void scrivi_blocco(int posto, const Blocco &b) = 0;
+  virtual bool leggi_parziale(Parziale &p) = 0;
+  virtual void scrivi_parziale(const Parziale &p) = 0;
+  virtual ~Memoria() = default;
+};
+
+class Diario {
+ public:
+  static constexpr int POSTI = 115;                      // 115 · 32 = 3680 giorni ≈ 10 anni
+  static constexpr uint32_t FIRMA_BLOCCO = 0x44474931;   // "DGI1"
+  static constexpr uint32_t FIRMA_PARZIALE = 0x44475031; // "DGP1"
+  static constexpr uint32_t SALVA_MS = 15UL * 60000UL;
+  static constexpr uint32_t BUCO_MS = 15UL * 60000UL;    // intervallo più lungo: non si conta
+
+  // All'avvio: riprende la giornata salvata (se c'è).
+  void avvio(Memoria &m) {
+    mem_ = &m;
+    Parziale p;
+    if (m.leggi_parziale(p) && p.firma == FIRMA_PARZIALE && p.contato_ms <= 86400000UL &&
+        p.acceso_ms <= p.contato_ms)
+      oggi_ = p;
+    else
+      oggi_ = Parziale{}, oggi_.firma = FIRMA_PARZIALE;
+  }
+
+  // A ogni passo della regolazione, DOPO la decisione sul relè.
+  void passo(const Ingressi &in, const Uscita &u) {
+    const uint32_t ora = in.ora_ms;
+    if (!iniziato_) iniziato_ = true, ultimo_ms_ = ora, salvato_ms_ = ora;
+    uint32_t dt = ora - ultimo_ms_;
+    ultimo_ms_ = ora;
+    if (dt > BUCO_MS) dt = 0;
+
+    if (in.orologio && in.data > 0 && in.data != oggi_.data) {
+      if (oggi_.data < 0) {  // prima ora valida: quello contato finora è di oggi
+        oggi_.data = in.data;
+        int d = in.minuto - static_cast<int>((oggi_.contato_ms + 30000UL) / 60000UL);
+        oggi_.dalle = static_cast<int16_t>(d < 0 ? 0 : d);
+      } else {                // mezzanotte (o ora spostata): si chiude il giorno, se ne apre uno nuovo
+        bool di_fila = in.data == oggi_.data + 1 && visto_ora_;
+        chiudi();
+        int32_t primo = oggi_.primo;
+        oggi_ = Parziale{};
+        oggi_.firma = FIRMA_PARZIALE;
+        oggi_.primo = primo;
+        oggi_.data = in.data;
+        oggi_.dalle = static_cast<int16_t>(di_fila ? 0 : in.minuto);
+        dt = 0;
+      }
+      if (oggi_.primo < 0 || oggi_.data < oggi_.primo) oggi_.primo = oggi_.data;
+      salva_parziale(ora);
+    }
+    if (in.orologio && in.data > 0) visto_ora_ = true;
+
+    oggi_.contato_ms += dt;
+    if (u.rele) oggi_.acceso_ms += dt;
+    if (u.rele && !rele_prima_) oggi_.accensioni++;
+    rele_prima_ = u.rele;
+    bool dato = in.lettura && u.guasto != Guasto::MUTO && u.guasto != Guasto::FUORI_SCALA &&
+                !std::isnan(in.temperatura);
+    if (dato) {
+      int16_t t = decimi(in.temperatura);
+      if (oggi_.t_min == T_NESSUNA || t < oggi_.t_min) oggi_.t_min = t;
+      if (oggi_.t_max == T_NESSUNA || t > oggi_.t_max) oggi_.t_max = t;
+      oggi_.somma += in.temperatura * (dt / 60000.0f);
+      oggi_.peso_ms += dt;
+    }
+    if (static_cast<uint32_t>(ora - salvato_ms_) >= SALVA_MS) salva_parziale(ora);
+  }
+
+  const Parziale &oggi() const { return oggi_; }
+  float media_oggi() const { return oggi_.peso_ms ? oggi_.somma / (oggi_.peso_ms / 60000.0f) : NAN; }
+
+  // Un giorno già chiuso (false = non registrato).
+  bool cerca(int32_t data, Giornata &g) {
+    if (data <= 0 || data > 65535) return false;
+    Blocco b;
+    if (!blocco(static_cast<uint32_t>(data) / GIORNI_BLOCCO, b)) return false;
+    g = b.g[data % GIORNI_BLOCCO];
+    return g.data == data;
+  }
+  // Minuti di caldaia accesa ieri (-1 = non registrato); letto una volta al giorno.
+  int ieri_min() {
+    if (oggi_.data < 0) return -1;
+    if (ieri_per_ != oggi_.data) {
+      Giornata g;
+      ieri_ = cerca(oggi_.data - 1, g) ? g.acceso_min : -1;
+      ieri_per_ = oggi_.data;
+    }
+    return ieri_;
+  }
+
+  // Blocco di 32 giorni (quello in uso dalla RAM, gli altri dalla memoria).
+  bool blocco(uint32_t indice, Blocco &b) {
+    if (cor_.firma == FIRMA_BLOCCO && cor_.indice == indice) return b = cor_, true;
+    if (!mem_ || !mem_->leggi_blocco(static_cast<int>(indice % POSTI), b)) return false;
+    return b.firma == FIRMA_BLOCCO && b.indice == indice;
+  }
+
+  // Per la pagina: "<indice>;" + 9 caratteri per giorno (base64url, 54 bit):
+  // acceso_min (11 bit, 2047 = giorno assente) · accensioni (10) · minima, massima, media (10 bit
+  // ciascuna: decimi + 100, 1023 = nessuna).
+  std::string testo_blocco(uint32_t indice) {
+    Blocco b;
+    bool ok = blocco(indice, b);
+    std::string s = std::to_string(indice) + ";";
+    for (int k = 0; k < GIORNI_BLOCCO; k++) {
+      const Giornata &g = b.g[k];
+      bool c = ok && g.data == indice * GIORNI_BLOCCO + k;
+      uint64_t v = c ? (g.acceso_min > 1440 ? 1440 : g.acceso_min) : 2047;
+      v = (v << 10) | (c ? (g.accensioni > 1023 ? 1023 : g.accensioni) : 0);
+      for (int16_t t : {g.t_min, g.t_max, g.t_med}) v = (v << 10) | (c ? cod10(t) : 1023);
+      v <<= 3;  // 51 → 54 bit
+      static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+      for (int i = 8; i >= 0; i--) s += A[(v >> (6 * i)) & 63];
+    }
+    return s;
+  }
+
+  // Per la pagina (text_sensor Oggi).
+  std::string oggi_json() {
+    char b[200];
+    auto t = [](int16_t x, char *o, size_t n) {
+      if (x == T_NESSUNA) std::snprintf(o, n, "null"); else std::snprintf(o, n, "%.1f", x / 10.0);
+    };
+    char lo[12], hi[12], me[12];
+    t(oggi_.t_min, lo, sizeof lo), t(oggi_.t_max, hi, sizeof hi);
+    float m = media_oggi();
+    if (std::isnan(m)) std::snprintf(me, sizeof me, "null"); else std::snprintf(me, sizeof me, "%.1f", m);
+    std::snprintf(b, sizeof b,
+                  "{\"d\":%ld,\"dl\":%d,\"s\":%lu,\"n\":%u,\"lo\":%s,\"hi\":%s,\"me\":%s,\"p\":%ld,\"i\":%d}",
+                  static_cast<long>(oggi_.data), oggi_.dalle, static_cast<unsigned long>(oggi_.acceso_ms / 1000),
+                  static_cast<unsigned>(oggi_.accensioni), lo, hi, me, static_cast<long>(oggi_.primo), ieri_min());
+    return b;
+  }
+
+  static int16_t decimi(float t) {
+    if (t < -300.0f) t = -300.0f;
+    if (t > 300.0f) t = 300.0f;
+    return static_cast<int16_t>(std::lround(t * 10.0f));
+  }
+
+ private:
+  static uint64_t cod10(int16_t t) {
+    if (t == T_NESSUNA) return 1023;
+    int v = t + 100;
+    return static_cast<uint64_t>(v < 0 ? 0 : v > 1000 ? 1000 : v);
+  }
+
+  void chiudi() {
+    const Parziale &p = oggi_;
+    if (p.data <= 0 || p.data > 65535 || !mem_) return;
+    Giornata g;
+    g.data = static_cast<uint16_t>(p.data);
+    uint32_t m = (p.acceso_ms + 30000UL) / 60000UL;
+    g.acceso_min = static_cast<uint16_t>(m > 1440 ? 1440 : m);
+    g.accensioni = p.accensioni;
+    g.t_min = p.t_min, g.t_max = p.t_max;
+    float med = media_oggi();
+    g.t_med = std::isnan(med) ? T_NESSUNA : decimi(med);
+
+    uint32_t indice = static_cast<uint32_t>(p.data) / GIORNI_BLOCCO;
+    int posto = static_cast<int>(indice % POSTI);
+    if (cor_.firma != FIRMA_BLOCCO || cor_.indice != indice) {
+      Blocco b;
+      bool letto = mem_->leggi_blocco(posto, b) && b.firma == FIRMA_BLOCCO;
+      if (letto && b.indice > indice) return;  // nel posto ci sono giorni PIÙ RECENTI: non si tocca
+      if (!letto || b.indice != indice) b = Blocco{}, b.firma = FIRMA_BLOCCO, b.indice = indice;
+      cor_ = b;
+    }
+    cor_.g[p.data % GIORNI_BLOCCO] = g;
+    mem_->scrivi_blocco(posto, cor_);
+    ieri_per_ = -1;
+  }
+  void salva_parziale(uint32_t ora) {
+    salvato_ms_ = ora;
+    oggi_.firma = FIRMA_PARZIALE;
+    if (mem_) mem_->scrivi_parziale(oggi_);
+  }
+
+  Memoria *mem_ = nullptr;
+  Parziale oggi_;
+  Blocco cor_;  // blocco dell'ultimo giorno chiuso
+  bool iniziato_ = false, rele_prima_ = false, visto_ora_ = false;
+  uint32_t ultimo_ms_ = 0, salvato_ms_ = 0;
+  int32_t ieri_per_ = -1;
+  int ieri_ = -1;
+};
+
 // ---------------------------------------------------------------- notifiche (Telegram)
 // Decide QUANDO e COSA scrivere; l'invio (HTTPS) lo fa il firmware. Non tocca mai la regolazione:
 // si chiama dopo `Termostato::passo()` e ne legge solo il risultato.
@@ -388,10 +681,11 @@ class Notifiche {
   void estraneo() { estranei_++; }
   bool in_volo() const { return in_volo_; }
 
-  // Dopo ogni passo della regolazione. `prima` = modalità prima del passo; pila in % (NAN = ignota).
-  void passo(const Termostato &t, const Uscita &u, const Ingressi &in, Modo prima, float pila) {
+  // Dopo ogni passo della regolazione e del diario. `prima` = modalità prima del passo; pila in %
+  // (NAN = ignota); i conti del giorno per il riepilogo vengono dal diario.
+  void passo(const Termostato &t, const Uscita &u, const Ingressi &in, Modo prima, float pila, Diario &d) {
     const uint32_t ora = in.ora_ms;
-    if (!iniziato_) iniziato_ = true, t0_ = ora, ultimo_ms_ = ora;
+    if (!iniziato_) iniziato_ = true, t0_ = ora;
     minuto_ = in.orologio ? in.minuto : -1;
 
     // 1. guasti: confermati, senza ripetizioni
@@ -415,6 +709,14 @@ class Notifiche {
     // 2. vacanza finita da sola (se la chiude la pagina, `prima` è già Automatico)
     if (prima == Modo::VACANZA && t.modo() == Modo::AUTOMATICO)
       metti("🏠 Vacanza finita: torna il programma automatico.");
+    if (u.accensione == 1)
+      metti("⏰ Accensione programmata: Manuale " + gradi(t.imp.manuale) + ".");
+    else if (u.accensione == -1)
+      metti("⏰ Accensione programmata saltata: l'ora è passata da più di 30 minuti "
+            "(centralina spenta o senza ora).");
+    else if (u.accensione == -2)
+      metti("⏰ Accensione programmata saltata: caldaia bloccata per il tempo massimo. "
+            "Scegli una modalità per sbloccarla.");
 
     // 3. pila del termometro (di nuovo dopo il cambio)
     if (!std::isnan(pila)) {
@@ -426,28 +728,12 @@ class Notifiche {
       }
     }
 
-    // 4. conti del giorno e riepilogo serale
-    uint32_t dt = ora - ultimo_ms_;
-    ultimo_ms_ = ora;
-    if (dt > 15UL * 60000UL) dt = 0;  // buco (non dovrebbe succedere): non si conta
-    if (in.orologio && in.giorno != giorno_) {  // primo orario valido o mezzanotte
-      giorno_ = in.giorno;
-      dalle_ = in.minuto;
-      riep_fatto_ = false;
-      t_min_ = NAN, t_max_ = NAN, somma_ = 0, peso_ = 0, acceso_ms_ = 0;
-      dt = 0;
-    }
-    bool dato = in.lettura && u.guasto != Guasto::MUTO && u.guasto != Guasto::FUORI_SCALA;
-    if (dato) {
-      if (std::isnan(t_min_) || in.temperatura < t_min_) t_min_ = in.temperatura;
-      if (std::isnan(t_max_) || in.temperatura > t_max_) t_max_ = in.temperatura;
-      somma_ += static_cast<double>(in.temperatura) * dt;
-      peso_ += dt;
-    }
-    if (u.rele) acceso_ms_ += dt;
+    // 4. riepilogo serale (una volta al giorno; acceso dopo le 21: niente, anche dopo un riavvio)
+    int giorno = in.data > 0 ? in.data : in.giorno;  // la data (se c'è): anche un salto di settimane è un giorno nuovo
+    if (in.orologio && giorno != giorno_) giorno_ = giorno, dalle_ = in.minuto, riep_fatto_ = false;
     if (in.orologio && giorno_ >= 0 && !riep_fatto_ && in.minuto >= ORA_RIEPILOGO) {
       riep_fatto_ = true;
-      if (dalle_ < ORA_RIEPILOGO) metti(riepilogo(pila));  // acceso dopo le 21: niente riepilogo
+      if (dalle_ < ORA_RIEPILOGO) metti(riepilogo(d, pila));
     }
   }
 
@@ -551,6 +837,16 @@ class Notifiche {
       if (*p == '.') *p = ',';
     return b;
   }
+  static std::string durata(unsigned m) {
+    char b[24];
+    std::snprintf(b, sizeof b, "%u h %02u min", m / 60, m % 60);
+    return b;
+  }
+  static std::string orario(int minuto) {
+    char b[8];
+    std::snprintf(b, sizeof b, "%02d:%02d", (minuto / 60) % 24, minuto % 60);
+    return b;
+  }
 
  private:
   void cambia_guasto(Guasto g, const Ingressi &in) {
@@ -575,18 +871,21 @@ class Notifiche {
             " di fila: spenta per sicurezza. Riparte scegliendo di nuovo una modalità.");
   }
 
-  std::string riepilogo(float pila) const {
+  std::string riepilogo(Diario &d, float pila) const {
+    const Parziale &o = d.oggi();
     std::string s = "📊 Oggi";
-    if (dalle_ > 0) s += " (dalle " + orario(dalle_) + ")";
-    unsigned m = static_cast<unsigned>(acceso_ms_ / 60000UL);
-    char b[48];
-    if (m == 0) s += ": caldaia mai accesa";
-    else std::snprintf(b, sizeof b, ": caldaia accesa %u h %02u min", m / 60, m % 60), s += b;
-    if (std::isnan(t_min_)) {
+    if (o.dalle > 0) s += " (dalle " + orario(o.dalle) + ")";
+    unsigned m = static_cast<unsigned>(o.acceso_ms / 60000UL);
+    s += m == 0 ? std::string(": caldaia mai accesa") : ": caldaia accesa " + durata(m);
+    int ieri = d.ieri_min();
+    if (ieri == 0) s += " (ieri mai accesa)";
+    else if (ieri > 0) s += " (ieri " + durata(static_cast<unsigned>(ieri)) + ")";
+    if (o.accensioni) s += " · " + std::to_string(o.accensioni) + (o.accensioni == 1 ? " accensione" : " accensioni");
+    if (o.t_min == T_NESSUNA) {
       s += " · temperatura non disponibile";
     } else {
-      s += " · minima " + gradi(t_min_) + " · massima " + gradi(t_max_);
-      if (peso_ > 0) s += " · media " + gradi(static_cast<float>(somma_ / peso_));
+      s += " · minima " + gradi(o.t_min / 10.0f) + " · massima " + gradi(o.t_max / 10.0f);
+      if (!std::isnan(d.media_oggi())) s += " · media " + gradi(d.media_oggi());
     }
     if (!std::isnan(pila)) s += " · pila " + intero(pila) + " %";
     return s + ".";
@@ -609,11 +908,6 @@ class Notifiche {
     int i = tentativi_ < 1 ? 0 : tentativi_ > 5 ? 4 : tentativi_ - 1;
     return s[i] * 1000UL;
   }
-  static std::string orario(int minuto) {
-    char b[8];
-    std::snprintf(b, sizeof b, "%02d:%02d", (minuto / 60) % 24, minuto % 60);
-    return b;
-  }
   static std::string intero(float x) { return std::to_string(static_cast<int>(std::lround(x))); }
 
   bool attive_ = true;
@@ -629,9 +923,6 @@ class Notifiche {
   // giorno
   int minuto_ = -1, giorno_ = -1, dalle_ = 0;
   bool riep_fatto_ = false;
-  uint32_t ultimo_ms_ = 0, acceso_ms_ = 0;
-  float t_min_ = NAN, t_max_ = NAN;
-  double somma_ = 0, peso_ = 0;
   // coda e invii (tempo reale)
   std::string coda_[MAX_CODA];
   bool risp_[MAX_CODA] = {};  // risposta a un comando (non un avviso)
@@ -657,12 +948,18 @@ enum class Azione : uint8_t {
   MANUALE_T,     // numero in Manuale: cambia la temperatura manuale
   NON_ORA,       // numero in Spento o Vacanza
   FUORI_LIMITI,  // temperatura fuori da 5…30 °C
-  NON_CAPITO
+  NON_CAPITO,
+  PROGRAMMATA,   // «tra 1 ora 23», «alle 18:30 22»: più tardi passa a Manuale (t = NAN: quella attuale)
+  ANNULLA_PROGRAMMATA
 };
 struct Comando {
   Azione a = Azione::NIENTE;
   float t = NAN;
+  int16_t tra = -1;     // PROGRAMMATA: minuti da adesso, oppure …
+  int16_t alle = -1;    // … minuto del giorno (la prossima volta che arriva)
+  bool domani = false;  // con «alle»: non oggi
 };
+constexpr int ACCENSIONE_MAX_MIN = 24 * 60;  // «tra …» al massimo un giorno
 
 constexpr int64_t COMANDO_VALIDO_S = 300;  // un comando più vecchio di 5 minuti non si esegue
 constexpr float T_COMANDO_MIN = 5.0f, T_COMANDO_MAX = 30.0f;
@@ -674,6 +971,134 @@ inline Provenienza provenienza(int64_t chat, int64_t mia, bool da_bot, int64_t d
   if (chat != mia || da_bot || mia == 0) return Provenienza::ESTRANEO;
   if (adesso - data > COMANDO_VALIDO_S) return Provenienza::SCADUTO;
   return Provenienza::BUONO;
+}
+
+// Parte di capisci(): cerca «tra/fra 1 ora | 2 ore | 30 minuti | un'ora | mezz'ora | 1 ora e mezza»,
+// «alle 18 | 18:30 | 18.30 | 18 e mezza», «domani alle 7». Restituisce false se non c'è nessuna di
+// queste parole; altrimenti ok = ora capita, r.tra/alle/domani e r.t = primo numero che non è l'ora.
+inline bool cerca_ora(const std::string &testo, Comando &r, bool &ok) {
+  std::string tk[16];
+  int n = 0;
+  std::string w;
+  auto cifra = [](char c) { return c >= '0' && c <= '9'; };
+  auto lettera = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+  size_t lim = testo.size() < 200 ? testo.size() : 200;
+  for (size_t i = 0; i <= lim; i++) {
+    char c = i < lim ? testo[i] : ' ';
+    bool unisci = (c == ',' || c == '.' || c == ':') && !w.empty() && cifra(w.back()) && i + 1 < lim &&
+                  cifra(testo[i + 1]);
+    if (lettera(c) || cifra(c) || unisci) {
+      if (!w.empty() && lettera(c) != lettera(w.back())) {  // «1h», «30min», «2ore»: due parole
+        if (n < 16) tk[n++] = w;
+        w.clear();
+      }
+      w += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c == ',' ? '.' : c;
+      continue;
+    }
+    if (!w.empty() && n < 16) tk[n++] = w;
+    w.clear();
+  }
+  int k = -1;
+  for (int i = 0; i < n && k < 0; i++)
+    if (tk[i] == "tra" || tk[i] == "fra" || tk[i] == "alle" || tk[i] == "domani") k = i;
+  if (k < 0) return false;
+  ok = false;
+
+  auto numero = [&](int i, float &v) {
+    if (i >= n || tk[i].empty() || tk[i].size() > 6) return false;
+    for (char d : tk[i])
+      if (!cifra(d) && d != '.') return false;
+    v = std::strtof(tk[i].c_str(), nullptr);
+    return true;
+  };
+  auto e_ = [&](int i, std::initializer_list<const char *> l) {
+    if (i >= n) return false;
+    for (const char *x : l)
+      if (tk[i] == x) return true;
+    return false;
+  };
+  bool usato[16] = {};
+  int tra = -1, alle = -1;
+  bool domani = false;
+  for (int i = 0; i < n; i++) {
+    if (tk[i] == "domani") {
+      domani = usato[i] = true;
+    } else if (tk[i] == "tra" || tk[i] == "fra") {
+      if (tra >= 0 || alle >= 0) return true;  // due ore nello stesso messaggio
+      usato[i] = true;
+      int j = i + 1, m = -1;
+      float v;
+      bool ore = true;
+      if (e_(j, {"un", "una"}) && e_(j + 1, {"ora"})) m = 60, j += 2;
+      else if (e_(j, {"mezz", "mezza"}) && e_(j + 1, {"ora"})) m = 30, j += 2, ore = false;
+      else if (e_(j, {"mezzora"})) m = 30, j += 1, ore = false;
+      else if (numero(j, v) && e_(j + 1, {"ora", "ore", "h"})) m = static_cast<int>(std::lround(v * 60)), j += 2;
+      else if (numero(j, v) && e_(j + 1, {"minuti", "minuto", "min", "m"}))
+        m = static_cast<int>(std::lround(v)), j += 2, ore = false;
+      else return true;
+      if (ore && e_(j, {"e"})) {  // «1 ora e mezza», «2 ore e 15 minuti»
+        if (e_(j + 1, {"mezza", "mezzo"})) m += 30, j += 2;
+        else if (numero(j + 1, v) && e_(j + 2, {"minuti", "minuto", "min", "m"}))
+          m += static_cast<int>(std::lround(v)), j += 3;
+      }
+      for (int x = i + 1; x < j; x++) usato[x] = true;
+      tra = m;
+    } else if (tk[i] == "alle") {
+      if (tra >= 0 || alle >= 0) return true;
+      usato[i] = true;
+      int j = i + 1;
+      if (e_(j, {"ore"})) j++;
+      if (j >= n) return true;
+      const std::string &x = tk[j];
+      int h = -1, m = 0;
+      size_t sep = x.find_first_of(".:");
+      bool solo_cifre = true;
+      for (char d : x)
+        if (!cifra(d) && d != '.' && d != ':') solo_cifre = false;
+      if (!solo_cifre || x.size() > 5) return true;
+      if (sep == std::string::npos) {
+        h = std::atoi(x.c_str());
+      } else {
+        if (x.size() - sep - 1 != 2 || sep == 0 || sep > 2) return true;  // «18.5» non è un'ora
+        h = std::atoi(x.substr(0, sep).c_str());
+        m = std::atoi(x.substr(sep + 1).c_str());
+      }
+      j++;
+      if (sep == std::string::npos && e_(j, {"e"})) {  // «alle 18 e mezza», «alle 7 e 15»
+        float v;
+        if (e_(j + 1, {"mezza", "mezzo"})) m = 30, j += 2;
+        else if (e_(j + 1, {"un"}) && e_(j + 2, {"quarto"})) m = 15, j += 3;
+        else if (numero(j + 1, v) && v == std::floor(v) && v < 60) m = static_cast<int>(v), j += 2;
+      }
+      if (h < 0 || h > 23 || m < 0 || m > 59) return true;
+      for (int y = i + 1; y < j; y++) usato[y] = true;
+      alle = h * 60 + m;
+    }
+  }
+  if ((tra < 0) == (alle < 0)) return true;               // nessuna ora (o due)
+  if (tra >= 0 && (domani || tra < 1 || tra > ACCENSIONE_MAX_MIN)) return true;
+  for (int i = 0; i < n; i++) {
+    float v;
+    if (!usato[i] && numero(i, v)) {
+      r.t = v;
+      break;
+    }
+  }
+  r.tra = static_cast<int16_t>(tra);
+  r.alle = static_cast<int16_t>(alle);
+  r.domani = domani;
+  ok = true;
+  return true;
+}
+
+// Minuti da adesso (minuto del giorno) all'accensione chiesta; -1 = il comando non ha un'ora.
+inline int minuti_a(const Comando &c, int minuto_ora) {
+  if (c.tra >= 0) return c.tra;
+  if (c.alle < 0) return -1;
+  int d = ((c.alle - minuto_ora) % 1440 + 1440) % 1440;
+  if (d == 0) d = 1440;                               // «alle 18:30» alle 18:30 = domani
+  if (c.domani && minuto_ora + d < 1440) d += 1440;   // «domani alle 22» alle 10 = tra 36 ore
+  return d;
 }
 
 // Testo libero o pulsante → azione. Parole intere (minuscole, senza accenti né emoji), virgola decimale.
@@ -710,7 +1135,23 @@ inline Comando capisci(const std::string &testo, Modo modo) {
     return false;
   };
   Comando r;
-  if (testo.find('?') != std::string::npos) r.a = Azione::STATO;  // una domanda non comanda mai
+  bool domanda = testo.find('?') != std::string::npos;
+  bool negato = c_e({"non", "no", "niente", "mai"});
+  bool ora_ok = false;
+  if (!domanda && cerca_ora(testo, r, ora_ok)) {  // accensione più tardi
+    if (!ora_ok || negato || c_e({"spegni", "spegnere", "spegnilo", "spento", "off", "stop", "auto", "automatico",
+                                   "programma", "annulla", "cancella"}))
+      return Comando{Azione::NON_CAPITO, NAN};
+    r.a = Azione::PROGRAMMATA;
+    if (!std::isnan(r.t)) {
+      if (r.t < T_COMANDO_MIN || r.t > T_COMANDO_MAX) return Comando{Azione::FUORI_LIMITI, r.t};
+      r.t = std::round(r.t * 2.0f) / 2.0f;
+    }
+    return r;
+  }
+  r = Comando{};
+  if (domanda) r.a = Azione::STATO;  // una domanda non comanda mai
+  else if (c_e({"annulla", "annullala", "annullare", "cancella"})) r.a = Azione::ANNULLA_PROGRAMMATA;
   else if (c_e({"spegni", "spegnere", "spegnilo", "spento", "off", "stop"})) r.a = Azione::SPENTO;
   else if (c_e({"auto", "automatico", "programma"})) r.a = Azione::AUTOMATICO;
   else if (c_e({"accendi", "accendere", "accendilo", "manuale", "on"})) r.a = Azione::ACCENDI;
@@ -722,8 +1163,8 @@ inline Comando capisci(const std::string &testo, Modo modo) {
   else r.a = Azione::NON_CAPITO;
   // «non accendere», «non spegnere»: una negazione non deve MAI fare il contrario di quel che si chiede
   bool cambia = r.a == Azione::ACCENDI || r.a == Azione::SPENTO || r.a == Azione::AUTOMATICO ||
-                r.a == Azione::TEMPORANEA || r.a == Azione::MANUALE_T;
-  if (cambia && c_e({"non", "no", "niente", "mai"})) return Comando{Azione::NON_CAPITO, NAN};
+                r.a == Azione::TEMPORANEA || r.a == Azione::MANUALE_T || r.a == Azione::ANNULLA_PROGRAMMATA;
+  if (cambia && negato) return Comando{Azione::NON_CAPITO, NAN};
 
   bool vuole_t = r.a == Azione::ACCENDI || r.a == Azione::TEMPORANEA || r.a == Azione::MANUALE_T ||
                  r.a == Azione::NON_ORA;
@@ -748,8 +1189,25 @@ inline std::string intero_testo(float x) {
   return b;
 }
 
+// «⏰ Alle 18:30 (tra 1 h 05 min) passa a Manuale 23,0 °C»; "" se non ce n'è.
+inline std::string testo_accensione(const Termostato &t) {
+  int64_t q = t.accensione_quando();
+  if (!q) return "";
+  std::string s = "⏰ ";
+  int32_t data;
+  int minuto;
+  if (t.ora_locale(q, data, minuto)) {
+    s += data == t.oggi() ? "Alle " : data == t.oggi() + 1 ? "Domani alle " : "Fra qualche giorno alle ";
+    s += Notifiche::orario(minuto);
+    if (q > t.adesso()) s += " (tra " + Notifiche::durata(static_cast<unsigned>((q - t.adesso() + 59) / 60)) + ")";
+  } else {
+    s += "Appena torna l'ora";
+  }
+  return s + " passa a Manuale " + Notifiche::gradi(t.accensione_t());
+}
+
 // Due righe sullo stato, per le risposte. temp = ultima temperatura (NAN = nessuna).
-inline std::string riassunto(const Termostato &t, const Uscita &u, float temp) {
+inline std::string riassunto(const Termostato &t, const Uscita &u, float temp, bool con_accensione = true) {
   std::string s;
   switch (t.modo()) {
     case Modo::SPENTO: s = "⛔ Spento"; break;
@@ -779,6 +1237,7 @@ inline std::string riassunto(const Termostato &t, const Uscita &u, float temp) {
   else if (u.guasto == Guasto::FUORI_SCALA) s += "\n⚠️ Valore del termometro impossibile: caldaia spenta.";
   else if (u.guasto == Guasto::TEMPO_MASSIMO)
     s += "\n⚠️ Tempo massimo superato: caldaia ferma finché non si sceglie di nuovo una modalità.";
+  if (con_accensione && t.accensione_quando()) s += "\n" + testo_accensione(t) + ".";
   return s;
 }
 
@@ -788,6 +1247,7 @@ inline const char *AIUTO_TELEGRAM =
     "• «auto»: torna il programma\n"
     "• «spento»: caldaia sempre spenta\n"
     "• «21,5»: in Automatico vale un'ora, in Manuale cambia la temperatura\n"
+    "• «tra 1 ora 23» o «alle 18:30 22»: più tardi passa a Manuale (una alla volta; «annulla» la toglie)\n"
     "• «stato»: come va in casa";
 
 inline const char *COMANDO_TARDI =
@@ -808,6 +1268,11 @@ inline std::string risposta(const Comando &c, const Termostato &t, const Uscita 
     case Azione::SPENTO: return "Fatto: spento, la caldaia non si accende.\n" + riassunto(t, u, temp);
     case Azione::TEMPORANEA: return "Fatto: per un'ora, poi torna il programma.\n" + riassunto(t, u, temp);
     case Azione::MANUALE_T: return "Fatto.\n" + riassunto(t, u, temp);
+    case Azione::PROGRAMMATA:
+      if (!t.accensione_quando()) return "Non sono riuscito a programmarla.\n" + riassunto(t, u, temp);
+      return "Fatto: " + testo_accensione(t) + ".\nScrivi «annulla» per toglierla.\n" + riassunto(t, u, temp, false);
+    case Azione::ANNULLA_PROGRAMMATA:
+      return "Fatto: nessuna accensione programmata.\n" + riassunto(t, u, temp);
     default: return riassunto(t, u, temp);
   }
 }
