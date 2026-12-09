@@ -5,10 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="claude:viewport-fit-sides" content="cover">
 <title>Termostato</title>
-<link rel="stylesheet" href="termostato.css">
+<script>
+  // anteprima: sempre i file appena modificati (il server di prova non dice al browser di non tenerli)
+  var v = '?v=' + Date.now();
+  document.write('<link rel="stylesheet" href="termostato.css' + v + '">');
+</script>
 </head>
 <body>
-<script src="termostato.js"></script>
-<script src="simulazione.js"></script>
+<script>
+  document.write('<script src="termostato.js' + v + '"><\/script><script src="simulazione.js' + v + '"><\/script>');
+</script>
 </body>
 </html>

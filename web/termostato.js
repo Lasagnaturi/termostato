@@ -486,12 +486,12 @@ function tgCard() {
     '<button type="button" data-act="tg" data-v="1" aria-pressed="' + on + '">Attive</button>' +
     '<button type="button" data-act="tg" data-v="0" aria-pressed="' + !on + '">Spente</button></div></div>' +
     '<div class="t-row"><span>Stato</span><span class="v ' + cls + '">' + stato + '</span></div>' +
-    '<div class="t-row"><span>Ultimo avviso</span><span class="v">' + (g.u ? esc(g.u) : '--') + '</span></div>' +
+    '<div class="t-row t-long"><span>Ultimo avviso</span><span class="v">' + (g.u ? esc(g.u) : '--') + '</span></div>' +
     '<div class="t-row"><span>Comandi dalla chat<br><small class="t-note" style="margin:0">«accendi», «auto», «spento», «21,5», «stato»</small></span>' +
     '<div class="t-seg" role="group" aria-label="Comandi da Telegram">' +
     '<button type="button" data-act="tgcmd" data-v="1" aria-pressed="' + !!S.tgCmd + '">Sì</button>' +
     '<button type="button" data-act="tgcmd" data-v="0" aria-pressed="' + !S.tgCmd + '">No</button></div></div>' +
-    (S.tgCmd ? '<div class="t-row"><span>Ultimo comando</span><span class="v">' + (g.c ? esc(g.c) : '--') + '</span></div>' : '') +
+    (S.tgCmd ? '<div class="t-row t-long"><span>Ultimo comando</span><span class="v">' + (g.c ? esc(g.c) : '--') + '</span></div>' : '') +
     (g.z ? '<div class="t-row"><span>Messaggi da sconosciuti</span><span class="v t-ko">' + g.z + (g.z === 1 ? ' ignorato' : ' ignorati') + '</span></div>' : '') +
     (g.k ? '' : '<p class="t-note">Servono il token del bot e il numero della chat in <code>secrets.yaml</code>, poi ricaricare il firmware.</p>') +
     '<button type="button" class="t-btn" data-act="tgtest" style="width:100%;margin-top:12px"' + (g.k && on ? '' : ' disabled') + '>Manda un messaggio di prova</button></div>';

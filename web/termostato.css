@@ -58,7 +58,10 @@ button{cursor:pointer}
 .t-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:48px;border-top:1px solid var(--line)}
 .t-row:first-of-type{border-top:0}
 .t-row span:last-child{text-align:right}
-.t-row .v{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
+.t-row .v{font-weight:600;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere}  /* a capo solo se non ci sta */
+.t-row.t-long{flex-direction:column;align-items:stretch;gap:2px;padding:10px 0}
+.t-row.t-long span:last-child{text-align:left}
+.t-row.t-long .v{white-space:normal;overflow-wrap:anywhere;font-weight:500}
 .t-ok{color:var(--r)}.t-ko{color:var(--bad)}
 
 /* avvisi */
