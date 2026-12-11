@@ -38,7 +38,13 @@ static void programma() {
   CASO("programma: lettura, scrittura, livelli");
   Programma p{};
   VERIFICA(leggi_programma(PROGRAMMA_PREDEFINITO, p));
-  VERIFICA(scrivi_programma(p) == PROGRAMMA_PREDEFINITO);
+  const std::string corto = scrivi_programma(p);  // la forma corta, come la scrive la pagina
+  VERIFICA(corto == "000N062G082R172G222N|000N062G082R172G222N|000N062G082R172G222N|"
+                    "000N062G082R172G222N|000N062G082R172G222N|000N080G230N|000N080G222N");
+  {
+    Programma c{};
+    VERIFICA(leggi_programma(corto, c) && stesso_programma(c, p));
+  }
   VERIFICA(livello_a(p, 0, 0) == 'N');
   VERIFICA(livello_a(p, 0, 6 * 60 + 29) == 'N');
   VERIFICA(livello_a(p, 0, 6 * 60 + 30) == 'G');
@@ -56,17 +62,36 @@ static void programma() {
       "0000N0800G0700R|0000N|0000N|0000N|0000N|0000N|0000N",   // orari non crescenti
       "0000N0800X|0000N|0000N|0000N|0000N|0000N|0000N",        // livello sconosciuto
       "0000N2460G|0000N|0000N|0000N|0000N|0000N|0000N",        // ora 24
-      "0000N0100G0200N0300G0400N0500G0600N|0000N|0000N|0000N|0000N|0000N|0000N",  // 7 fasce
+      "0000N0100G0200N0300G0400N0500G0600N0700G0800N|0000N|0000N|0000N|0000N|0000N|0000N",  // 9 fasce
+      "000N010G020N030G040N050G060N070G080N|000N|000N|000N|000N|000N|000N",  // 9 fasce, forma corta
+      "000N064G|000N|000N|000N|000N|000N|000N",               // quarto d'ora 4 (non esiste)
+      "000N06G|000N|000N|000N|000N|000N|000N",                 // orario di 2 cifre
+      "000N00630G|000N|000N|000N|000N|000N|000N",              // orario di 5 cifre
+      "000N062|000N|000N|000N|000N|000N|000N",                 // forma corta troncata
       "0000N08|0000N|0000N|0000N|0000N|0000N|0000N",           // fascia troncata
       "0000N||0000N|0000N|0000N|0000N|0000N",                  // giorno vuoto
   };
   for (const char *c : cattivi) {
     Programma q = p;
     VERIFICA(!leggi_programma(c, q));
-    VERIFICA(scrivi_programma(q) == PROGRAMMA_PREDEFINITO);
+    VERIFICA(stesso_programma(q, p));
   }
   Programma q{};
   VERIFICA(leggi_programma("0000N0100G0200N0300G0400N0500G|0000G|0000R|0000N|0000N|0000N|0000N", q));
+
+  CASO("programma: 8 fasce, forma corta e vecchia insieme");
+  VERIFICA(leggi_programma("0000N0100G0200N0300G0400N0500G0600N0700G|0000G|0000R|0000N|0000N|0000N|0000N", q));
+  VERIFICA(q.g[0].n == 8 && q.g[0].f[7].minuto == 7 * 60 && q.g[0].f[7].livello == 'G');
+  VERIFICA(leggi_programma("000N0630G082R1745G|000N|000N|000N|000N|000N|000N", q));  // mescolate
+  VERIFICA(q.g[0].n == 4 && q.g[0].f[1].minuto == 6 * 60 + 30 && q.g[0].f[2].minuto == 8 * 60 + 30 &&
+           q.g[0].f[3].minuto == 17 * 60 + 45);
+  VERIFICA(scrivi_programma(q).substr(0, 17) == "000N062G082R173G|");
+  {
+    std::string pieno;  // 8 fasce ogni giorno: in forma corta ci sta nei 255 caratteri di ESPHome
+    for (int d = 0; d < 7; d++) pieno += std::string(d ? "|" : "") + "000N061G072R110G133N171G202R223N";
+    VERIFICA(pieno.size() == 230 && leggi_programma(pieno, q) && scrivi_programma(q) == pieno);
+    VERIFICA(livello_a(q, 3, 23 * 60 + 50) == 'N' && livello_a(q, 3, 22 * 60 + 44) == 'R');
+  }
 }
 
 static void automatico() {
@@ -225,6 +250,8 @@ static void sicurezze() {
   VERIFICA(u.rele);
 }
 
+static bool ha(const std::string &s, const char *x);
+
 static void testi() {
   CASO("stato per la pagina");
   Termostato t;
@@ -246,17 +273,41 @@ static void testi() {
   VERIFICA(stato_json(t, u, in) ==
            "{\"m\":\"auto\",\"f\":\"temp\",\"l\":\"\",\"r\":22.0,\"g\":\"\",\"c\":1,\"tr\":3000,\"o\":1,\"a\":0,\"t\":20.00}");
 
-  CASO("storico: codifica e giro dopo 288 punti");
+  CASO("storico: codifica e giro dopo 1008 punti (7 giorni a 10 minuti)");
   Storico s;
-  VERIFICA(s.testo() == "300;0;");
+  VERIFICA(s.testo() == "600;0;");
   s.aggiungi(20.5f, 21.0f, true, 1800000000LL);
   // 20,5 → 305 = 4·64+49 → "Ex"; 21,0 → 310·2+1 = 621 = 9·64+45 → "Jt"
-  VERIFICA(s.testo() == "300;1800000000;ExJt");
-  s.aggiungi(NAN, NAN, false, 1800000300LL);
-  VERIFICA(s.testo() == "300;1800000300;ExJt___-");  // 4095 → "__", 2047·2 = 4094 → "_-"
-  for (int k = 0; k < 400; k++) s.aggiungi(18.0f, 18.0f, false, 0);
+  VERIFICA(s.testo() == "600;1800000000;ExJt");
+  s.aggiungi(NAN, NAN, false, 1800000600LL);
+  VERIFICA(s.testo() == "600;1800000600;ExJt___-");  // 4095 → "__", 2047·2 = 4094 → "_-"
+  for (int k = 0; k < 1100; k++) s.aggiungi(18.0f, 18.0f, false, 0);
   VERIFICA(s.punti() == Storico::N);
   VERIFICA(s.testo().size() == 6 + Storico::N * 4);
+
+  CASO("riepilogo su richiesta: un carattere per ora, giorni dal calendario");
+  {
+    Termostato t;
+    Storico st;
+    VERIFICA(riepilogo_storico(st, t) == "📈 Nessun dato registrato dall'ultimo avvio della centralina.");
+    Ingressi in0 = ingresso(20.0f, 4, 9, 0, 0);  // epoch 1800000000 = venerdì 15/1/2027 09:00 ora locale
+    in0.data = giorni_civili(2027, 1, 15);
+    t.passo(in0);
+    for (int k = 0; k < 18; k++)            // 3 ore: 18,0 → 19,7 °C, caldaia accesa i primi 90 minuti
+      st.aggiungi(18.0f + k * 0.1f, 20.0f, k < 9, 1800000000LL + k * 600);
+    std::string r = riepilogo_storico(st, t);
+    VERIFICA(ha(r, "🌡️ T, più scuro = più caldo: ░ 18,2 °C → █ 19,4 °C\n") && testo_html(r));  // medie orarie 18,25 · 18,85 · 19,45
+    VERIFICA(ha(r, "\n<b>Ven 15/1</b> · 18,0–19,7 °C · caldaia 1 h 30 min\n<pre>T ░▓█\nC ██·\n  9</pre>"));
+    VERIFICA(ha(r, "In tutto: caldaia accesa 1 h 30 min."));
+    VERIFICA(!ha(r, "senza ora"));
+    Termostato senza;  // nessun passo: ora sconosciuta → giorni contati dal primo dato
+    r = riepilogo_storico(st, senza);
+    VERIFICA(ha(r, "senza ora") && ha(r, "\n<b>Giorno 1</b> · "));
+    for (int k = 18; k < 144; k++) st.aggiungi(19.0f, 20.0f, false, 1800000000LL + k * 600);  // giorno intero
+    r = riepilogo_storico(st, senza);
+    VERIFICA(ha(r, "\n  0     6     12    18</pre>"));
+    VERIFICA(!testo_html("📈 Nessun dato registrato dall'ultimo avvio della centralina."));
+  }
 }
 
 // ---------------------------------------------------------------- notifiche
@@ -585,6 +636,14 @@ static void comandi() {
     in = ingresso(21.0f, 0, 7, 0, 20000);
     u = t.passo(in);
     VERIFICA(ha(risposta(capisci("stato", M), t, u, 21.0f), "caldaia spenta (temperatura raggiunta)"));
+    VERIFICA(capisci("riepilogo", M).a == Azione::RIEPILOGO);
+    VERIFICA(capisci("Mi mandi il grafico della settimana?", M).a == Azione::RIEPILOGO);
+    VERIFICA(capisci("/start", M).a == Azione::AIUTO);
+    {
+      Storico vuoto;
+      VERIFICA(ha(risposta(capisci("grafico", M), t, u, 21.0f, &vuoto), "Nessun dato registrato"));
+    }
+    VERIFICA(ha(AIUTO_TELEGRAM, "«riepilogo»"));
     in.lettura = false;
     u = t.passo(in);
     VERIFICA(ha(risposta(capisci("stato", M), t, u, NAN), "In casa -- · caldaia spenta\n⚠️ Termometro muto"));
@@ -656,7 +715,7 @@ static void comandi() {
     }
     n.comando_ricevuto("accendi \"21\"");
     n.estraneo();
-    VERIFICA(ha(n.stato_json(0), ",\"c\":\"accendi \\\"21\\\"\",\"z\":1}"));
+    VERIFICA(ha(n.stato_json(0), ",\"c\":\"accendi \\\"21\\\"\",\"d\":\"\",\"z\":1}"));
   }
 }
 

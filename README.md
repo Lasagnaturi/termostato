@@ -15,7 +15,7 @@ smartphone sul Wi-Fi di casa. Niente cloud né account, spesa intorno ai 15 €.
 è aperto; tempo massimo di accensione; senza ora usa una temperatura di riserva.
 
 **Notifiche Telegram** (facoltative): avvisi quando qualcosa non va (termometro muto o con valori assurdi,
-tempo massimo, pila scarica), quando torna a posto, a fine vacanza e al riavvio, più un riepilogo alle 21.
+tempo massimo, pila scarica), quando torna a posto, a fine vacanza e al riavvio, più un riepilogo alle 21; dalla scheda Analisi, su richiesta, gli ultimi giorni come grafico a caratteri.
 Mai a raffica: stesso avviso al massimo ogni 30 minuti, non più di 6 messaggi all'ora.
 
 **Comandi da Telegram**: dalla stessa chat, anche fuori casa, con i pulsanti sotto la chat o scrivendo
@@ -28,7 +28,7 @@ viene eseguito.
 ## La pagina
 
 Cinque schede: **Casa** (quadrante, − / + per un'ora, modalità, «Accendi più tardi…»), **Programma** (giorno per giorno, tre
-livelli Giorno / Ridotta / Notte, «Copia su…»), **Analisi** (oggi, ultime 6–24 ore, storico giornaliero
+livelli Giorno / Ridotta / Notte, «Copia su…»), **Analisi** (oggi, ultime 6 ore – 7 giorni, storico giornaliero
 per settimana / mese / anno, file CSV da scaricare), **Vacanza**, **Impostazioni** con diagnosi.
 
 Per provarla senza hardware, con dati simulati, apri `web/anteprima.html` tramite un piccolo server:

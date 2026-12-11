@@ -37,7 +37,10 @@ static std::string programma_casuale() {
     int n = intero(1, MAX_FASCE), m = 0;
     for (int k = 0; k < n && m < 1440; k++) {
       char b[8];
-      std::snprintf(b, sizeof b, "%02d%02d%c", m / 60, m % 60, "GRN"[intero(0, 2)]);
+      if (intero(0, 1))  // forma corta o vecchia, a caso
+        std::snprintf(b, sizeof b, "%02d%d%c", m / 60, m % 60 / 15, "GRN"[intero(0, 2)]);
+      else
+        std::snprintf(b, sizeof b, "%02d%02d%c", m / 60, m % 60, "GRN"[intero(0, 2)]);
       s += b;
       m += 15 * intero(1, 30);
     }
@@ -299,10 +302,12 @@ static void stress_programma(long prove) {
   for (; passo < prove; passo++) {
     std::string s;
     if (passo % 3 == 0) {
-      s = programma_casuale();  // valido: deve essere letto e riscritto uguale
-      Programma p;
+      s = programma_casuale();  // valido: deve essere letto, e riscritto (forma corta) deve valere uguale
+      Programma p, q;
       REGOLA(leggi_programma(s, p), "programma valido rifiutato");
-      REGOLA(scrivi_programma(p) == s, "programma non riscritto uguale");
+      std::string r = scrivi_programma(p);
+      REGOLA(r.size() <= 230, "programma riscritto troppo lungo per ESPHome");
+      REGOLA(leggi_programma(r, q) && stesso_programma(p, q), "programma non riscritto uguale");
       continue;
     }
     if (passo % 3 == 1) {  // valido con un carattere cambiato, tolto o aggiunto
@@ -326,7 +331,8 @@ static void stress_programma(long prove) {
           if (k) REGOLA(p.g[d].f[k].minuto > p.g[d].f[k - 1].minuto, "orari non crescenti accettati");
         }
       }
-      REGOLA(scrivi_programma(p) == s, "programma accettato ma riscritto diverso");
+      Programma q;
+      REGOLA(leggi_programma(scrivi_programma(p), q) && stesso_programma(p, q), "programma accettato ma riscritto diverso");
     } else {
       REGOLA(std::memcmp(&p, &prima, sizeof p) == 0, "programma rifiutato ma modificato");
     }

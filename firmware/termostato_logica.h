@@ -14,7 +14,7 @@
 
 namespace termo {
 
-constexpr int MAX_FASCE = 6;
+constexpr int MAX_FASCE = 8;
 constexpr uint32_t TEMPORANEA_MS = 3600000UL;  // − / + in Automatico valgono 1 ora
 constexpr float T_MIN = -5.0f;                 // fuori da questo intervallo il dato non è credibile
 constexpr float T_MAX = 45.0f;
@@ -28,8 +28,11 @@ enum class Fonte : uint8_t { NESSUNA, PROGRAMMA, TEMPORANEA, MANUALE, VACANZA, R
 enum class Guasto : uint8_t { NESSUNO, MUTO, FUORI_SCALA, TEMPO_MASSIMO };
 
 // ---------------------------------------------------------------- programma settimanale
-// Testo: 7 giorni Lun→Dom separati da '|', ogni fascia "HHMM" + livello (G Giorno, R Ridotta,
-// N Notte). Prima fascia sempre 0000, orari crescenti, al massimo 6 fasce al giorno.
+// Testo: 7 giorni Lun→Dom separati da '|', ogni fascia = orario + livello (G Giorno, R Ridotta,
+// N Notte). Orario "HHq" (q = quarto d'ora 0…3: "062G" = 06:30 Giorno, forma scritta dalla pagina)
+// oppure "HHMM" (forma vecchia, sempre accettata: "0630G"). Prima fascia sempre alle 00:00, orari
+// crescenti, al massimo 8 fasce al giorno: in forma corta 7 × 8 × 4 + 6 = 230 caratteri, sotto i 255
+// che un testo di ESPHome può contenere (in forma vecchia 8 fasce ogni giorno non ci starebbero).
 struct Fascia {
   uint16_t minuto;
   char livello;
@@ -52,17 +55,27 @@ inline bool leggi_programma(const std::string &s, Programma &out) {
     Giorno &g = p.g[d];
     g.n = 0;
     while (i < s.size() && s[i] != '|') {
-      if (i + 5 > s.size() || g.n >= MAX_FASCE) return false;
-      for (int k = 0; k < 4; k++)
-        if (s[i + k] < '0' || s[i + k] > '9') return false;
-      int h = (s[i] - '0') * 10 + (s[i + 1] - '0');
-      int m = (s[i + 2] - '0') * 10 + (s[i + 3] - '0');
-      char l = s[i + 4];
+      if (g.n >= MAX_FASCE) return false;
+      size_t j = i;  // cifre dell'orario: 3 (forma corta) o 4 (forma vecchia), poi la lettera
+      while (j < s.size() && j - i < 5 && s[j] >= '0' && s[j] <= '9') j++;
+      if (j >= s.size()) return false;
+      int h, m;
+      if (j - i == 4) {
+        h = (s[i] - '0') * 10 + (s[i + 1] - '0');
+        m = (s[i + 2] - '0') * 10 + (s[i + 3] - '0');
+      } else if (j - i == 3) {
+        h = (s[i] - '0') * 10 + (s[i + 1] - '0');
+        m = (s[i + 2] - '0') * 15;
+        if (s[i + 2] > '3') return false;
+      } else {
+        return false;
+      }
+      char l = s[j];
       if (h > 23 || m > 59 || !livello_valido(l)) return false;
       uint16_t mm = static_cast<uint16_t>(h * 60 + m);
       if (g.n == 0 ? mm != 0 : mm <= g.f[g.n - 1].minuto) return false;
       g.f[g.n++] = {mm, l};
-      i += 5;
+      i = j + 1;
     }
     if (g.n == 0) return false;
     if (d < 6) {
@@ -75,17 +88,31 @@ inline bool leggi_programma(const std::string &s, Programma &out) {
   return true;
 }
 
+// Forma corta (come la pagina); un orario fuori dai quarti d'ora resta in forma vecchia.
 inline std::string scrivi_programma(const Programma &p) {
   std::string s;
   char b[8];
   for (int d = 0; d < 7; d++) {
     if (d) s += '|';
     for (int k = 0; k < p.g[d].n; k++) {
-      std::snprintf(b, sizeof b, "%02d%02d%c", p.g[d].f[k].minuto / 60, p.g[d].f[k].minuto % 60, p.g[d].f[k].livello);
+      int h = p.g[d].f[k].minuto / 60, m = p.g[d].f[k].minuto % 60;
+      if (m % 15 == 0)
+        std::snprintf(b, sizeof b, "%02d%d%c", h, m / 15, p.g[d].f[k].livello);
+      else
+        std::snprintf(b, sizeof b, "%02d%02d%c", h, m, p.g[d].f[k].livello);
       s += b;
     }
   }
   return s;
+}
+
+inline bool stesso_programma(const Programma &a, const Programma &b) {
+  for (int d = 0; d < 7; d++) {
+    if (a.g[d].n != b.g[d].n) return false;
+    for (int k = 0; k < a.g[d].n; k++)
+      if (a.g[d].f[k].minuto != b.g[d].f[k].minuto || a.g[d].f[k].livello != b.g[d].f[k].livello) return false;
+  }
+  return true;
 }
 
 constexpr const char *PROGRAMMA_PREDEFINITO =
@@ -334,14 +361,15 @@ inline std::string stato_json(const Termostato &t, const Uscita &u, const Ingres
 }
 
 // ---------------------------------------------------------------- storico per il grafico
-// 288 punti (24 h a 5 minuti) in RAM. Testo: "300;<epoch ultimo punto o 0>;" + 4 caratteri a punto:
+// 1008 punti (7 giorni a 10 minuti, ~4 KB) in RAM, persi al riavvio. Testo: "600;<epoch ultimo punto o 0>;"
+// + 4 caratteri a punto:
 // 2 per la temperatura, 2 per richiesta e caldaia, in base64url (A–Z a–z 0–9 - _).
 // Temperatura: round(t·10)+100, 4095 = nessun dato. Richiesta: (round(r·10)+100)·2 + caldaia,
 // con 2047 al posto della richiesta se Spento.
 class Storico {
  public:
-  static constexpr int N = 288;
-  static constexpr uint32_t PASSO_S = 300;
+  static constexpr int N = 1008;
+  static constexpr uint32_t PASSO_S = 600;  // = interval dello storico nello YAML
 
   void aggiungi(float t, float richiesta, bool caldaia, int64_t epoch) {
     t_[testa_] = cod_t(t);
@@ -351,6 +379,15 @@ class Storico {
     epoch_ = epoch;
   }
   int punti() const { return n_; }
+  // k-esimo punto dal più vecchio (0 … punti() − 1); epoch 0 = ora sconosciuta.
+  void punto(int k, float &t, float &r, bool &h, int64_t &epoch) const {
+    int i = (testa_ - n_ + k + N) % N;
+    t = t_[i] == 4095 ? NAN : (static_cast<int>(t_[i]) - 100) / 10.0f;
+    int c = s_[i] >> 1;
+    r = c == 2047 ? NAN : (c - 100) / 10.0f;
+    h = (s_[i] & 1) != 0;
+    epoch = epoch_ ? epoch_ - static_cast<int64_t>(n_ - 1 - k) * PASSO_S : 0;
+  }
 
   std::string testo() const {
     std::string s;
@@ -758,10 +795,12 @@ class Notifiche {
   }
 
   // Risposta di Telegram al messaggio dato da `da_inviare` (codice HTTP; < 0 = nessuna risposta).
-  void esito(bool ok, uint32_t reale_ms, int codice) {
+  // `spiegazione` = campo "description" della risposta di Telegram (mai l'URL: conterrebbe il token).
+  void esito(bool ok, uint32_t reale_ms, int codice, const std::string &spiegazione = std::string()) {
     if (!in_volo_) return;
     in_volo_ = false;
     codice_ = ok ? 0 : codice;
+    if (!ok) spiegazione_ = spiegazione;
     if (ok) {
       togli(0);
       persi_ -= persi_detti_;  // quelli persi durante l'invio si diranno col prossimo
@@ -809,6 +848,8 @@ class Notifiche {
     testo_json(s, ultimo_, 120);
     s += "\",\"c\":\"";
     testo_json(s, comando_, 80);
+    s += "\",\"d\":\"";
+    testo_json(s, codice_ ? spiegazione_ : std::string(), 100);
     return s + "\",\"z\":" + std::to_string(estranei_) + "}";
   }
 
@@ -911,6 +952,7 @@ class Notifiche {
   static std::string intero(float x) { return std::to_string(static_cast<int>(std::lround(x))); }
 
   bool attive_ = true;
+  std::string spiegazione_;  // dell'ultimo invio fallito
   // guasti
   bool iniziato_ = false;
   uint32_t t0_ = 0;
@@ -950,7 +992,8 @@ enum class Azione : uint8_t {
   FUORI_LIMITI,  // temperatura fuori da 5…30 °C
   NON_CAPITO,
   PROGRAMMATA,   // «tra 1 ora 23», «alle 18:30 22»: più tardi passa a Manuale (t = NAN: quella attuale)
-  ANNULLA_PROGRAMMATA
+  ANNULLA_PROGRAMMATA,
+  RIEPILOGO      // «riepilogo», «grafico»: lo Storico in RAM a caratteri (non cambia nulla)
 };
 struct Comando {
   Azione a = Azione::NIENTE;
@@ -1150,7 +1193,9 @@ inline Comando capisci(const std::string &testo, Modo modo) {
     return r;
   }
   r = Comando{};
-  if (domanda) r.a = Azione::STATO;  // una domanda non comanda mai
+  // il riepilogo non cambia nulla: vale anche come domanda («mi mandi il grafico?») o con altre parole
+  if (c_e({"riepilogo", "riassunto", "grafico", "grafici", "settimana", "storico"})) r.a = Azione::RIEPILOGO;
+  else if (domanda) r.a = Azione::STATO;  // una domanda non comanda mai
   else if (c_e({"annulla", "annullala", "annullare", "cancella"})) r.a = Azione::ANNULLA_PROGRAMMATA;
   else if (c_e({"spegni", "spegnere", "spegnilo", "spento", "off", "stop"})) r.a = Azione::SPENTO;
   else if (c_e({"auto", "automatico", "programma"})) r.a = Azione::AUTOMATICO;
@@ -1241,6 +1286,126 @@ inline std::string riassunto(const Termostato &t, const Uscita &u, float temp, b
   return s;
 }
 
+// Riepilogo su richiesta (pulsante «Invia riepilogo Telegram»): quello che c'è nello Storico in RAM
+// (fino a 7 giorni), un carattere per ora. Riga 🌡️ = temperatura media dell'ora su una scala unica per
+// tutto il messaggio (▁ … █, '·' = nessun dato); riga 🔥 = caldaia: ▁ spenta, ▄ meno di metà ora, █ di più.
+// Senza ora valida le ore non si possono mettere nei giorni: lo dice e manda un riepilogo senza date.
+constexpr const char *RIEPILOGO_HTML = "📈 Riepilogo";
+inline std::string riepilogo_storico(const Storico &st, const Termostato &t) {
+  struct Ora { float somma = 0; int n = 0, acc = 0, tot = 0; };
+  struct Giorno { int32_t data = 0; Ora o[24]; int da = 24, a = -1; float lo = NAN, hi = NAN; int acc = 0; };
+  // Solo blocchi presenti in quasi tutti i caratteri a larghezza fissa (Consolas non ha ▁▂▃…: presi da
+  // un altro carattere, più larghi, e le colonne si spostano). Più scuro = più caldo.
+  static const char *const LIVELLO[] = {"░", "▒", "▓", "█"};
+  static const char *const NOMI[] = {"Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"};
+  constexpr int MAX_G = 9;  // 7 giorni toccano al massimo 8 date
+  if (st.punti() == 0) return "📈 Nessun dato registrato dall'ultimo avvio della centralina.";
+
+  Giorno g[MAX_G];
+  int ng = 0;
+  bool con_ora = true;
+  float lo = NAN, hi = NAN;
+  int acc_tot = 0;
+  for (int k = 0; k < st.punti(); k++) {
+    float temp, r;
+    bool h;
+    int64_t e;
+    st.punto(k, temp, r, h, e);
+    int32_t data;
+    int minuto;
+    if (!e || !t.ora_locale(e, data, minuto)) {  // senza ora: giorni di 24 ore contati dal primo punto
+      con_ora = false;
+      data = k / (24 * 3600 / static_cast<int>(Storico::PASSO_S));
+      minuto = (k % (24 * 3600 / static_cast<int>(Storico::PASSO_S))) * static_cast<int>(Storico::PASSO_S) / 60;
+    }
+    if (!ng || g[ng - 1].data != data) {
+      if (ng == MAX_G) break;
+      g[ng] = Giorno{};
+      g[ng++].data = data;
+    }
+    Giorno &G = g[ng - 1];
+    Ora &o = G.o[minuto / 60];
+    if (minuto / 60 < G.da) G.da = minuto / 60;
+    if (minuto / 60 > G.a) G.a = minuto / 60;
+    o.tot++;
+    if (h) o.acc++, G.acc++, acc_tot++;
+    if (!std::isnan(temp)) {
+      o.somma += temp, o.n++;
+      if (std::isnan(G.lo) || temp < G.lo) G.lo = temp;
+      if (std::isnan(G.hi) || temp > G.hi) G.hi = temp;
+    }
+  }
+  for (int d = 0; d < ng; d++)
+    for (int o = 0; o < 24; o++)
+      if (g[d].o[o].n) {
+        float m = g[d].o[o].somma / g[d].o[o].n;
+        if (std::isnan(lo) || m < lo) lo = m;
+        if (std::isnan(hi) || m > hi) hi = m;
+      }
+
+  const unsigned passo_min = Storico::PASSO_S / 60;
+  // HTML di Telegram (parse_mode HTML, vedi testo_html): le barre in <pre>, a larghezza fissa, così le
+  // righe T e C e il righello delle ore restano in colonna. Nel testo non ci sono < > & da proteggere.
+  std::string s = RIEPILOGO_HTML;
+  s += " dalla memoria della centralina, un carattere per ora";
+  if (!con_ora) s += " (senza ora: giorni contati dal primo dato, non dal calendario)";
+  s += ".\n";
+  if (!std::isnan(lo))
+    s += "🌡️ T, più scuro = più caldo: ░ " + Notifiche::gradi(lo) + " → █ " + Notifiche::gradi(hi) + "\n";
+  s += "🔥 C, caldaia: █ accesa, ▄ meno di mezz'ora, · spenta\n";
+  for (int d = 0; d < ng; d++) {
+    const Giorno &G = g[d];
+    s += "\n<b>";
+    if (con_ora) {
+      // giorni dal 1/1/1970 (giovedì) → giorno della settimana e data (Hinnant, civil_from_days)
+      int32_t z = G.data + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+      unsigned doe = static_cast<unsigned>(z - era * 146097);
+      unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+      unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+      unsigned dd = doy - (153 * mp + 2) / 5 + 1, mm = mp < 10 ? mp + 3 : mp - 9;
+      char b[24];
+      std::snprintf(b, sizeof b, "%s %u/%u", NOMI[((G.data % 7) + 10) % 7], dd, mm);
+      s += b;
+    } else {
+      s += "Giorno " + std::to_string(d + 1);
+    }
+    s += "</b>";
+    if (!std::isnan(G.lo)) {
+      std::string a = Notifiche::gradi(G.lo), b = Notifiche::gradi(G.hi);
+      s += " · " + a.substr(0, a.size() - 4) + "–" + b;  // "17,2–20,8 °C"
+    }
+    s += G.acc ? " · caldaia " + Notifiche::durata(G.acc * passo_min) : std::string(" · caldaia mai accesa");
+    s += "\n<pre>T ";
+    for (int o = G.da; o <= G.a; o++) {
+      const Ora &x = G.o[o];
+      if (!x.n) { s += " "; continue; }
+      int i = hi - lo < 0.05f ? 2 : static_cast<int>(std::lround((x.somma / x.n - lo) / (hi - lo) * 3.0f));
+      s += LIVELLO[i < 0 ? 0 : i > 3 ? 3 : i];
+    }
+    s += "\nC ";
+    for (int o = G.da; o <= G.a; o++) {
+      const Ora &x = G.o[o];
+      s += !x.acc ? "·" : x.acc * 2 < x.tot ? "▄" : "█";
+    }
+    // righello: le ore 0, 6, 12, 18 sotto la loro colonna (se c'è posto)
+    std::string r(static_cast<size_t>(G.a - G.da + 1), ' ');
+    size_t libero = 0;
+    for (int o = G.da; o <= G.a; o++) {
+      size_t pos = static_cast<size_t>(o - G.da);
+      std::string n = std::to_string(o);
+      if ((o % 6 && o != G.da) || pos < libero || pos + n.size() > r.size()) continue;
+      r.replace(pos, n.size(), n);
+      libero = pos + n.size() + 1;
+    }
+    while (!r.empty() && r.back() == ' ') r.pop_back();
+    s += "\n  " + r + "</pre>";
+  }
+  s += "\n🔥 In tutto: caldaia accesa " + Notifiche::durata(acc_tot * passo_min) + ".";
+  return s;
+}
+// Il riepilogo è l'unico messaggio in HTML (gli altri sono testo semplice, senza nulla da proteggere).
+inline bool testo_html(const std::string &testo) { return testo.rfind(RIEPILOGO_HTML, 0) == 0; }
+
 inline const char *AIUTO_TELEGRAM =
     "Puoi scrivere (o usare i pulsanti):\n"
     "• «accendi» o «accendi 21»: Manuale, resta così finché non scrivi «auto»\n"
@@ -1248,15 +1413,20 @@ inline const char *AIUTO_TELEGRAM =
     "• «spento»: caldaia sempre spenta\n"
     "• «21,5»: in Automatico vale un'ora, in Manuale cambia la temperatura\n"
     "• «tra 1 ora 23» o «alle 18:30 22»: più tardi passa a Manuale (una alla volta; «annulla» la toglie)\n"
-    "• «stato»: come va in casa";
+    "• «stato»: come va in casa\n"
+    "• «riepilogo»: gli ultimi giorni (fino a 7) in grafico, un carattere per ora";
 
 inline const char *COMANDO_TARDI =
     "Un comando è arrivato dopo più di 5 minuti (centralina senza Internet?): non l'ho eseguito. "
     "Ripetilo se serve.";
 
 // Risposta a un comando già eseguito (t, u, temp letti DOPO la regolazione).
-inline std::string risposta(const Comando &c, const Termostato &t, const Uscita &u, float temp) {
+inline std::string risposta(const Comando &c, const Termostato &t, const Uscita &u, float temp,
+                            const Storico *st = nullptr) {
   switch (c.a) {
+    case Azione::RIEPILOGO:
+      if (st) return riepilogo_storico(*st, t);
+      return riassunto(t, u, temp);
     case Azione::AIUTO: return AIUTO_TELEGRAM;
     case Azione::NON_CAPITO: return std::string("Non ho capito.\n") + AIUTO_TELEGRAM;
     case Azione::FUORI_LIMITI: return "La temperatura va da 5 a 30 °C: non ho cambiato nulla.";

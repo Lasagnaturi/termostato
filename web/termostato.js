@@ -15,20 +15,54 @@
 (function () {
 'use strict';
 
+/* La pagina di web_server v3 non ha il tag viewport: senza, il telefono la impagina larga 980 px e la
+   rimpicciolisce. Lo mettiamo subito, prima di disegnare (l'anteprima lo ha già nel suo HTML). */
+if (!document.querySelector('meta[name="viewport"]')) {
+  var vp = document.createElement('meta');
+  vp.name = 'viewport';
+  vp.content = 'width=device-width, initial-scale=1, viewport-fit=cover';
+  (document.head || document.documentElement).appendChild(vp);
+}
+
+/* Icone: nella scheda del browser (SVG) e per la scorciatoia sulla schermata Home (PNG 192 px: iPhone e
+   Android non usano l'SVG). Dentro la pagina perché web_server non serve file nostri. PNG = web/icona.py. */
+(function () {
+  var h = document.head || document.documentElement;
+  var png = 'data:image/png;base64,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';
+  var add = function (tag, at) {
+    var e = document.createElement(tag);
+    for (var k in at) e.setAttribute(k, at[k]);
+    h.appendChild(e);
+  };
+  /* ESPHome mette <link rel=icon href=data:> (icona vuota): si toglie, altrimenti vince quella */
+  Array.prototype.forEach.call(document.querySelectorAll('link[rel~="icon"]'), function (l) { l.remove(); });
+  {
+    add('link', { rel: 'icon', type: 'image/svg+xml', href: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23f2570f'/><rect x='26' y='10' width='12' height='34' rx='6' fill='%23fff'/><circle cx='32' cy='46' r='10' fill='%23fff'/><rect x='29.5' y='22' width='5' height='24' rx='2.5' fill='%23f2570f'/><circle cx='32' cy='46' r='6' fill='%23f2570f'/><path d='M42 16h4M42 22h4M42 28h4' stroke='%23fff' stroke-width='3' stroke-linecap='round'/></svg>" });
+    add('link', { rel: 'icon', type: 'image/png', sizes: '192x192', href: png });
+  }
+  add('link', { rel: 'apple-touch-icon', href: png });
+  add('meta', { name: 'apple-mobile-web-app-title', content: 'Termostato' });
+  add('meta', { name: 'application-name', content: 'Termostato' });
+  add('meta', { name: 'theme-color', content: '#f2570f' });
+})();
+
 /* ---------- programma: testo <-> fasce ---------- */
 var LV = { G: 'Giorno', R: 'Ridotta', N: 'Notte' };
 var DAYS = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'];
 var DAYS_L = ['Lunedì', 'Martedì', 'Mercoledì', 'Giovedì', 'Venerdì', 'Sabato', 'Domenica'];
-var MAX_SLOTS = 6;
+var MAX_SLOTS = 8;
 
+/* Fascia = orario + livello: "HHq" (q = quarto d'ora 0…3, "062G" = 06:30 Giorno) oppure la forma
+   vecchia "HHMM" ("0630G"), come leggi_programma nel firmware. Si scrive sempre la forma corta:
+   8 fasce × 7 giorni stanno così nei 255 caratteri di un testo di ESPHome. */
 function parseProgram(txt) {
   var days = String(txt || '').split('|');
   var out = [];
   for (var d = 0; d < 7; d++) {
-    var s = days[d] || '', slots = [];
-    for (var i = 0; i + 5 <= s.length; i += 5) {
-      var h = +s.substr(i, 2), m = +s.substr(i + 2, 2), l = s[i + 4];
-      if (h < 24 && m < 60 && LV[l]) slots.push({ m: h * 60 + m, l: l });
+    var s = days[d] || '', slots = [], re = /(\d{3,4})([GRN])/g, x;
+    while ((x = re.exec(s))) {
+      var t = x[1], h = +t.substr(0, 2), m = t.length === 4 ? +t.substr(2, 2) : +t[2] * 15;
+      if (h < 24 && m < 60) slots.push({ m: h * 60 + m, l: x[2] });
     }
     out.push(normalize(slots));
   }
@@ -36,7 +70,7 @@ function parseProgram(txt) {
 }
 function serialize(prog) {
   return prog.map(function (day) {
-    return day.map(function (p) { return pad(p.m / 60 | 0) + pad(p.m % 60) + p.l; }).join('');
+    return day.map(function (p) { return pad(p.m / 60 | 0) + ((p.m % 60) / 15 | 0) + p.l; }).join('');
   }).join('|');
 }
 /* ordina, arrotonda a 15 min, prima fascia alle 00:00, unisce livelli uguali consecutivi */
@@ -475,7 +509,7 @@ function tgCard() {
   if (!g.k) { stato = 'non configurate'; cls = 't-ko'; }
   else if (!on) stato = 'spente';
   else if (g.e) {
-    stato = (g.e === -1 ? 'rete non raggiungibile' : g.e === -2 ? 'nessuna risposta' : 'errore ' + g.e) +
+    stato = (g.e === -1 ? 'rete non raggiungibile' : g.e === -2 ? 'nessuna risposta' : 'errore ' + g.e + (g.d ? ' (' + esc(g.d) + ')' : '')) +
       (g.r ? ' · riprova tra ' + Math.max(1, Math.round(g.r / 60)) + ' min' : '');
     cls = 't-ko';
   }
@@ -485,7 +519,7 @@ function tgCard() {
     '<div class="t-row"><span>Avvisi e riepilogo delle 21</span><div class="t-seg" role="group" aria-label="Notifiche">' +
     '<button type="button" data-act="tg" data-v="1" aria-pressed="' + on + '">Attive</button>' +
     '<button type="button" data-act="tg" data-v="0" aria-pressed="' + !on + '">Spente</button></div></div>' +
-    '<div class="t-row"><span>Stato</span><span class="v ' + cls + '">' + stato + '</span></div>' +
+    '<div class="t-row' + (g.d && g.e ? ' t-long' : '') + '"><span>Stato</span><span class="v ' + cls + '">' + stato + '</span></div>' +
     '<div class="t-row t-long"><span>Ultimo avviso</span><span class="v">' + (g.u ? esc(g.u) : '--') + '</span></div>' +
     '<div class="t-row"><span>Comandi dalla chat<br><small class="t-note" style="margin:0">«accendi», «auto», «spento», «21,5», «stato»</small></span>' +
     '<div class="t-seg" role="group" aria-label="Comandi da Telegram">' +
@@ -495,6 +529,16 @@ function tgCard() {
     (g.z ? '<div class="t-row"><span>Messaggi da sconosciuti</span><span class="v t-ko">' + g.z + (g.z === 1 ? ' ignorato' : ' ignorati') + '</span></div>' : '') +
     (g.k ? '' : '<p class="t-note">Servono il token del bot e il numero della chat in <code>secrets.yaml</code>, poi ricaricare il firmware.</p>') +
     '<button type="button" class="t-btn" data-act="tgtest" style="width:100%;margin-top:12px"' + (g.k && on ? '' : ' disabled') + '>Manda un messaggio di prova</button></div>';
+}
+/* Riepilogo su richiesta (scheda Analisi): grafico a caratteri degli ultimi giorni in RAM, mandato in chat */
+function tgRecapCard() {
+  var g = S.tg;
+  if (!g) return '';
+  return '<div class="t-card"><h2>Riepilogo su Telegram</h2>' +
+    '<p class="t-note">Manda nella chat i giorni che la centralina ha in memoria (fino a 7), un carattere per ora: ' +
+    'temperatura e caldaia accesa. Utile prima di spegnerla o aggiornarla, perché al riavvio si azzerano.</p>' +
+    '<button type="button" class="t-btn" data-act="tgrecap" style="width:100%;margin-top:4px"' + (g.k ? '' : ' disabled') + '>Invia riepilogo</button>' +
+    (g.k ? '' : '<p class="t-note">Telegram non è ancora configurato (vedi Impostazioni).</p>') + '</div>';
 }
 
 /* ---------- Analisi: ultime ore ----------
@@ -509,21 +553,25 @@ function histPoints(hours) {
 }
 function readout(p, last) {
   if (!p) return '';
-  return '<b>' + fDeg(p.t) + '</b> ' + (last ? 'adesso' : 'alle ' + fClock(p.ts)) +
+  var oggi = new Date(p.ts).toDateString() === new Date().toDateString();
+  var quando = oggi ? 'alle ' + fClock(p.ts) :
+    new Date(p.ts).toLocaleDateString('it-IT', { weekday: 'short', day: 'numeric' }) + ' alle ' + fClock(p.ts);
+  return '<b>' + fDeg(p.t) + '</b> ' + (last ? 'adesso' : quando) +
     ' · impostata ' + (p.s == null ? 'spento' : fDeg(p.s)) + (p.h ? ' · <span class="t-hotx">caldaia accesa</span>' : '');
 }
 function chartCard() {
   var pts = histPoints(ui.range);
-  var seg = '<div class="t-seg" role="group" aria-label="Periodo">' + [6, 12, 24].map(function (h) {
-    return '<button type="button" data-act="range" data-v="' + h + '" aria-pressed="' + (ui.range === h) + '">' + h + ' h</button>';
+  var seg = '<div class="t-seg" role="group" aria-label="Periodo">' + [6, 24, 72, 168].map(function (h) {
+    return '<button type="button" data-act="range" data-v="' + h + '" aria-pressed="' + (ui.range === h) + '">' +
+      (h <= 24 ? h + ' h' : h / 24 + ' g') + '</button>';
   }).join('') + '</div>';
-  if (pts.length < 2) return '<div class="t-card"><div class="t-gh"><h2>Ultime ore</h2>' + seg + '</div>' +
-    '<p class="t-note">Ancora pochi dati: la centralina registra un punto ogni 5 minuti.</p></div>';
+  if (pts.length < 2) return '<div class="t-card"><div class="t-gh"><h2>Ultimi giorni</h2>' + seg + '</div>' +
+    '<p class="t-note">Ancora pochi dati: la centralina registra un punto ogni 10 minuti.</p></div>';
   var tv = pts.map(function (p) { return p.t; }).filter(function (x) { return x != null; });
   var on = pts.filter(function (p) { return p.h; }).length * S.history.step;
   var avg = tv.reduce(function (a, b) { return a + b; }, 0) / tv.length;
   var span = pts.length * S.history.step;
-  return '<div class="t-card"><div class="t-gh"><h2>Ultime ore</h2>' + seg + '</div>' +
+  return '<div class="t-card"><div class="t-gh"><h2>Ultimi giorni</h2>' + seg + '</div>' +
     '<div class="t-read" id="t-read" aria-live="polite">' + readout(pts[pts.length - 1], true) + '</div>' +
     '<div class="t-fig" id="t-fig" role="img" aria-label="Temperatura delle ultime ' + ui.range + ' ore"></div>' +
     '<div class="t-legend"><span><i class="ln"></i>In casa</span><span><i class="ds"></i>Impostata</span><span><i class="bd"></i>Caldaia accesa</span></div>' +
@@ -532,7 +580,7 @@ function chartCard() {
     '<div><small>Massima</small><b>' + fDeg(Math.max.apply(null, tv)) + '</b></div>' +
     '<div><small>Media</small><b>' + fDeg(avg) + '</b></div>' +
     '<div><small>Caldaia accesa</small><b>' + fUptime(on) + ' <small style="display:inline">(' + Math.round(on / span * 100) + '%)</small></b></div></div>' +
-    '<p class="t-note">Dati tenuti in memoria dalla centralina: un punto ogni 5 minuti, si azzerano se si riavvia.</p>';
+    '<p class="t-note">Dati tenuti in memoria dalla centralina: un punto ogni 10 minuti per 7 giorni, si azzerano se si riavvia.</p>';
 }
 /* ---------- Analisi ----------
    Oggi (S.today, dal text_sensor Oggi), le ultime 24 ore (Storico) e lo storico giornaliero: la
@@ -655,7 +703,7 @@ var PREV = { sett: 'la settimana prima', mese: 'il mese prima', anno: "l'anno pr
 
 function viewAnalisi() {
   syncToday();
-  return alerts() + todayCard() + chartCard() + historyCard();
+  return alerts() + todayCard() + chartCard() + tgRecapCard() + historyCard();
 }
 function todayCard() {
   var o = S.today;
@@ -714,7 +762,7 @@ function historyCard() {
     h += '<p class="t-note">Rispetto a ' + PREV[ui.per] + ': ' + (dlt > 0 ? '+' : dlt < 0 ? '−' : '') + Math.abs(dlt) + ' % di ore al giorno' +
       ' (' + fDur(full.min / full.days) + ' contro ' + fDur(prev.min / prev.days) + (P.b >= t ? ', oggi escluso' : '') + ').</p>';
   }
-  h += '<div class="t-card"><h2>Scarica i dati</h2><p class="t-note">Un file CSV (si apre con Excel) con tutti i giorni salvati e le ultime 24 ore, un punto ogni 5 minuti.</p>' +
+  h += '<div class="t-card"><h2>Scarica i dati</h2><p class="t-note">Un file CSV (si apre con Excel) con tutti i giorni salvati e gli ultimi 7 giorni, un punto ogni 10 minuti.</p>' +
     '<button type="button" class="t-btn" data-act="csv"' + (ui.csv ? ' disabled' : '') + '>' + (ui.csv ? 'Preparo il file…' : 'Scarica dati (CSV)') + '</button>' +
     '<p class="t-note">La centralina tiene un riassunto al giorno per circa 10 anni (salvato a mezzanotte) e salva la giornata in corso ogni 15 minuti.</p></div>';
   return h;
@@ -734,8 +782,8 @@ function downloadCsv() {
       if (!r) continue;
       L.push([ymd(ddate(d)), Math.round(r.m), num(r.m / 60, 2), r.n, num(r.lo, 1), num(r.me, 1), num(r.hi, 1)].join(';'));
     }
-    L.push('', 'Ultime 24 ore (un punto ogni 5 minuti)', 'Ora;Temperatura (°C);Impostata (°C);Caldaia accesa');
-    histPoints(24).forEach(function (q) {
+    L.push('', 'Ultimi 7 giorni (un punto ogni 10 minuti)', 'Ora;Temperatura (°C);Impostata (°C);Caldaia accesa');
+    histPoints(168).forEach(function (q) {
       var dt = new Date(q.ts);
       L.push([ymd(dt) + ' ' + fClock(q.ts), num(q.t, 1), num(q.s, 1), q.h ? 1 : 0].join(';'));
     });
@@ -806,14 +854,19 @@ function drawChart(fig) {
     h += '<line class="gl" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v).toFixed(1) + '" y2="' + y(v).toFixed(1) + '"/>' +
       '<text x="' + (L - 6) + '" y="' + (y(v) + 4).toFixed(1) + '" text-anchor="end">' + v + '°</text>';
   }
-  var hs = ui.range <= 6 ? 1 : ui.range <= 12 ? 2 : 4;
+  /* asse del tempo: ore fino a 24 h; oltre, una riga a mezzanotte con il giorno (e una senza scritta
+     a mezzogiorno per 3 giorni) */
+  var hs = ui.range <= 6 ? 1 : ui.range <= 12 ? 2 : ui.range <= 24 ? 4 : 12;
   if (W < 340 && hs < 4) hs *= 2;
   var d0 = new Date(t0); d0.setMinutes(0, 0, 0);
   for (var tt = d0.getTime() + 3600000; tt < t1; tt += 3600000) {
-    var hh = new Date(tt).getHours();
+    var dt = new Date(tt), hh = dt.getHours();
     if (hh % hs) continue;
+    var lbl = ui.range <= 24 ? pad(hh) + ':00' :
+      hh === 0 ? dt.toLocaleDateString('it-IT', { weekday: 'short' }) + (ui.range <= 72 ? ' ' + dt.getDate() : '') : '';
+    if (ui.range > 72 && hh !== 0) continue;
     h += '<line class="gl v" x1="' + x(tt).toFixed(1) + '" x2="' + x(tt).toFixed(1) + '" y1="' + T + '" y2="' + (H - B) + '"/>' +
-      '<text x="' + x(tt).toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + pad(hh) + ':00</text>';
+      (lbl ? '<text x="' + x(tt).toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + lbl + '</text>' : '');
   }
   /* impostata (a gradini) e temperatura */
   var ds = '', ln = '', pen = false, pen2 = false;
@@ -908,6 +961,7 @@ function onClick(ev) {
   else if (act === 'tg') { S.tgOn = v === '1'; render(true); send('tg', v === '1'); }
   else if (act === 'tgcmd') { S.tgCmd = v === '1'; render(true); send('tgCmd', v === '1'); }
   else if (act === 'tgtest') { send('tgTest'); toast('Messaggio di prova in partenza'); }
+  else if (act === 'tgrecap') { send('tgRecap'); toast('Riepilogo in partenza'); }
   else if (backend && backend.onAction) backend.onAction(act, v);
 }
 function clampT(t) { return Math.min(30, Math.max(5, Math.round(t * 2) / 2)); }
@@ -991,7 +1045,7 @@ function esphome() {
     if (p.length < 3) return null;
     var A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     var c = function (i) { return A.indexOf(p[2][i]) * 64 + A.indexOf(p[2][i + 1]); };
-    var H = { step: +p[0] || 300, end: +p[1] ? +p[1] * 1000 : Date.now(), t: [], s: [], h: [] };
+    var H = { step: +p[0] || 600, end: +p[1] ? +p[1] * 1000 : Date.now(), t: [], s: [], h: [] };
     for (var i = 0; i + 4 <= p[2].length; i += 4) {
       var t = c(i), r = c(i + 2);
       H.t.push(t === 4095 ? null : (t - 100) / 10);
@@ -1123,6 +1177,7 @@ function esphome() {
       else if (cmd === 'tg') post('switch', 'Notifiche Telegram', a ? 'turn_on' : 'turn_off');
       else if (cmd === 'tgCmd') post('switch', 'Comandi da Telegram', a ? 'turn_on' : 'turn_off');
       else if (cmd === 'tgTest') post('button', 'Messaggio di prova Telegram', 'press');
+      else if (cmd === 'tgRecap') post('button', 'Invia riepilogo Telegram', 'press');
     }
   };
 }

@@ -31,17 +31,18 @@ function fintoGiorno(d) {
 }
 s.today = { d: OGGI, dl: 0, s: 2 * 3600 + 25 * 60, n: 5, lo: 18.9, hi: 20.8, me: 19.9, p: OGGI - 400, i: fintoGiorno(OGGI - 1).m };
 var caldaiaPrima = false;
-var T = window.Termostato, STEP = 300;
+var T = window.Termostato, STEP = 600;
 
-/* 24 ore di storico finto: segue il programma, la casa scalda ~1,3°/h e perde ~0,5°/h */
+/* 7 giorni di storico finto (un punto ogni 10 minuti, come la centralina): segue il programma,
+   la casa scalda ~1,3°/h e perde ~0,5°/h */
 (function buildHistory() {
-  var n = 288, end = Math.floor(Date.now() / (STEP * 1000)) * STEP * 1000;
+  var n = 7 * 24 * 3600 / STEP, end = Math.floor(Date.now() / (STEP * 1000)) * STEP * 1000;
   var prog = T.parseProgram(s.program), temp = 17.4, heat = false, t = [], sv = [], h = [];
   for (var i = 0; i < n; i++) {
     var d = new Date(end - (n - 1 - i) * STEP * 1000);
     var set = s.levels[T.levelAt(prog[(d.getDay() + 6) % 7], d.getHours() * 60 + d.getMinutes())];
     if (temp < set - s.settings.ist) heat = true; else if (temp >= set) heat = false;
-    temp += (heat ? 0.11 : -0.042) + (Math.random() - 0.5) * 0.03;
+    temp += (heat ? 0.22 : -0.084) + (Math.random() - 0.5) * 0.05;
     t.push(+temp.toFixed(1)); sv.push(set); h.push(heat ? 1 : 0);
   }
   s.temp = t[n - 1]; s.heating = heat;
@@ -111,6 +112,7 @@ function cmd(c, a) {
   else if (c === 'cancelSchedule') s.sched.at = 0;
   else if (c === 'tgCmd') s.tgCmd = a;
   else if (c === 'tg') { s.tgOn = a; s.tg.a = a ? 1 : 0; }
+  else if (c === 'tgRecap') { var d2 = new Date(now); s.tg.n++; s.tg.u = ('0' + d2.getHours()).slice(-2) + ':' + ('0' + d2.getMinutes()).slice(-2) + ' · 📈 Riepilogo (anteprima: nessun invio vero)'; }
   else if (c === 'tgTest') { var d = new Date(now); s.tg.n++; s.tg.u = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2) + ' · 👋 Messaggio di prova dal termostato: le notifiche funzionano.'; }
   evaluate(); emit();
 }

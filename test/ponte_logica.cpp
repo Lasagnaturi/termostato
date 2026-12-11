@@ -15,7 +15,7 @@
 //   oggi                           → JSON del text_sensor Oggi
 //   giorni <indice>                → testo del text_sensor Giorni (blocco di 32 giorni)
 //   storico <t|nan> <r|nan> <h> <epoch>  → testo dello Storico
-//   tg_conf <0|1> | tg_attive <0|1> | tg_avvio <motivo> | tg_prova   → ok
+//   tg_conf <0|1> | tg_attive <0|1> | tg_avvio <motivo> | tg_prova | tg_riepilogo   → ok
 //   tg_invia <reale_ms>            → messaggio da mandare adesso (a capo = \n) | - (niente)
 //   tg_esito <0|1> <reale_ms> <codice>  → ok
 //   tg_stato <reale_ms>            → JSON per il text_sensor Telegram
@@ -178,6 +178,8 @@ int main() {
       nt.avvio(m.c_str()); std::cout << "ok";
     } else if (c == "tg_prova") {
       nt.prova(); std::cout << "ok";
+    } else if (c == "tg_riepilogo") {
+      nt.rispondi(riepilogo_storico(st, t)); std::cout << "ok";
     } else if (c == "tg_invia") {
       uint32_t ms; in >> ms; std::string m;
       if (!nt.da_inviare(ms, m)) m = "-";
@@ -210,7 +212,7 @@ int main() {
     } else if (c == "tg_risposta") {
       int a; std::string tv; in >> a >> tv;
       Comando k; k.a = static_cast<Azione>(a); k.t = num(tv);
-      nt.rispondi(risposta(k, t, ultima, ultima_t));
+      nt.rispondi(risposta(k, t, ultima, ultima_t, &st));
       std::cout << "ok";
     } else if (c == "tg_stato") {
       uint32_t ms; in >> ms; std::cout << nt.stato_json(ms);

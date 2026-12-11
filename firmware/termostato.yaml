@@ -64,10 +64,11 @@ ota:
 web_server:
   port: 80
   version: 3
-  auth:
-    type: digest  # la password non viaggia in chiaro
-    username: !secret web_username
-    password: !secret web_password
+  # Accesso senza password (decisione dell'11/12/2026: basta la password del Wi-Fi). Per richiederla:
+  # auth:
+  #   type: digest  # la password non viaggia in chiaro
+  #   username: !secret web_username
+  #   password: !secret web_password
   # Solo la nostra pagina, dentro il firmware: nessuno script da Internet (vale anche su 192.168.4.1)
   css_url: ""
   js_url: ""
@@ -154,7 +155,7 @@ interval:
   - interval: 10s
     then:
       - script.execute: regola
-  - interval: 300s  # un punto del grafico ogni 5 minuti
+  - interval: 600s  # un punto del grafico ogni 10 minuti (= termo::Storico::PASSO_S, 7 giorni in RAM)
     then:
       - lambda: |-
           bool buona = g_ultima.guasto != termo::Guasto::MUTO && g_ultima.guasto != termo::Guasto::FUORI_SCALA;
@@ -178,9 +179,12 @@ interval:
           then:
             - http_request.post:
                 url: "https://api.telegram.org/bot${telegram_token}/sendMessage"
+                request_headers:  # ESPHome non lo mette da solo: senza, Telegram legge un modulo vuoto
+                  Content-Type: application/json
                 json: !lambda |-
                   root["chat_id"] = "${telegram_chat_id}";
-                  root["text"] = g_tg_testo;  // testo semplice: niente parse_mode, niente da proteggere
+                  root["text"] = g_tg_testo;  // testo semplice, tranne il riepilogo (barre in <pre>)
+                  if (termo::testo_html(g_tg_testo)) root["parse_mode"] = "HTML";
                   if (id(comandi_tg).state) {  // pulsanti fissi sotto la chat
                     JsonObject k = root["reply_markup"].to<JsonObject>();
                     JsonArray righe = k["keyboard"].to<JsonArray>();
@@ -192,8 +196,17 @@ interval:
                     k["resize_keyboard"] = true;
                     k["is_persistent"] = true;
                   }
+                capture_response: true  # per leggere il motivo di un rifiuto ("description")
+                max_response_buffer_size: 1kB
                 on_response:
-                  - lambda: g_notifiche.esito(response->status_code == 200, millis(), response->status_code);
+                  - lambda: |-
+                      std::string perche;
+                      if (response->status_code != 200)
+                        json::parse_json(body, [&](JsonObject root) -> bool {
+                          perche = root["description"] | "";
+                          return true;
+                        });
+                      g_notifiche.esito(response->status_code == 200, millis(), response->status_code, perche);
                 on_error:
                   - lambda: g_notifiche.esito(false, millis(), -1);
       - if:  # comandi: chiede a Telegram il prossimo messaggio (ogni 20 s; subito dopo uno arrivato)
@@ -288,7 +301,7 @@ interval:
                       }
                       id(regola).execute();  // risposta sullo stato DOPO la regolazione
                       float t = g_ultima.guasto == termo::Guasto::MUTO ? NAN : id(temperatura).state;
-                      g_notifiche.rispondi(termo::risposta(c, g_logica, g_ultima, t));
+                      g_notifiche.rispondi(termo::risposta(c, g_logica, g_ultima, t, &g_storico));
                 on_error:
                   - lambda: g_ascolto.errore(millis());
       - lambda: |-
@@ -470,6 +483,10 @@ button:
     name: Messaggio di prova Telegram
     on_press:
       - lambda: g_notifiche.prova();
+  - platform: template  # dalla pagina: grafico a caratteri di quello che c'è in RAM (fino a 7 giorni)
+    name: Invia riepilogo Telegram
+    on_press:
+      - lambda: g_notifiche.rispondi(termo::riepilogo_storico(g_storico, g_logica));
 
 number:
   # Scheda Analisi: la pagina chiede un blocco di 32 giorni (data / 32), la risposta arriva in «Giorni»

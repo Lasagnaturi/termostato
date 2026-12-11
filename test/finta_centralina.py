@@ -38,7 +38,7 @@ RADICE = Path(__file__).resolve().parent.parent
 WEB = RADICE / "web"
 DIARIO = RADICE / "test" / "finta_diario.bin"  # «memoria permanente» del diario (ignorata da git)
 PONTE = Path(os.environ.get("FINTA_PONTE") or RADICE / "test" / "ponte_logica.exe")  # per provare una logica modificata
-PASSO_STORICO = 300
+PASSO_STORICO = 600  # come termo::Storico::PASSO_S
 MASCHERA = 0xFFFFFFFF
 MODI = ["Automatico", "Manuale", "Spento", "Vacanza"]
 PREDEFINITO = (
@@ -65,7 +65,7 @@ PROVA_NUMERI = {  # come firmware/banco.yaml
 PILA = 86  # batteria del termometro finto (%)
 CHAT = 12345  # chat «mia» della finta centralina (POST /finta/telegram usa questa se non se ne dà un'altra)
 AZIONI = ["niente", "stato", "aiuto", "accendi", "automatico", "spento", "temporanea", "manuale_t",
-          "non_ora", "fuori_limiti", "non_capito", "programmata", "annulla_programmata"]  # come termo::Azione
+          "non_ora", "fuori_limiti", "non_capito", "programmata", "annulla_programmata", "riepilogo"]  # come termo::Azione
 NESSUNA = "2000-01-01 00:00:00"  # «Accensione programmata» vuota
 
 
@@ -252,12 +252,13 @@ class Centralina:
         prog = {"G": self.num["Giorno"], "R": self.num["Ridotta"], "N": self.num["Notte"]}
         giorni = [[(int(g[i:i + 2]) * 60 + int(g[i + 2:i + 4]), g[i + 4]) for i in range(0, len(g), 5)]
                   for g in PREDEFINITO.split("|")]
-        for i in range(288):
-            e = fine - (287 - i) * PASSO_STORICO
+        n = 7 * 24 * 3600 // PASSO_STORICO  # 7 giorni, come termo::Storico::N
+        for i in range(n):
+            e = fine - (n - 1 - i) * PASSO_STORICO
             d = datetime.fromtimestamp(e)
             r = prog[[l for (m, l) in giorni[d.weekday()] if m <= d.hour * 60 + d.minute][-1]]
             acceso = t < r - 0.3 or (acceso and t < r)
-            t += (0.11 if acceso else -0.042) + (random.random() - 0.5) * 0.03
+            t += (0.22 if acceso else -0.084) + (random.random() - 0.5) * 0.05
             self.storico_txt = self.ponte(f"storico {t:.2f} {r} {int(acceso)} {e}")
         self.casa = t
         self.storico_fine = fine
@@ -318,6 +319,7 @@ class Centralina:
         binario("switch", "Comandi da Telegram", self.tg_comandi)
         sensore("Blocco libero più grande", 96000 + random.randint(-1000, 1000), 0, "B")
         s["button/Messaggio di prova Telegram"] = {}
+        s["button/Invia riepilogo Telegram"] = {}
         testo("text_sensor", "Telegram", self.ponte(f"tg_stato {self.millis()}"))
         if self.banco:
             p = self.prova
@@ -524,6 +526,8 @@ class Centralina:
                 self.ponte("annulla")
             elif dominio == "button" and nome == "Messaggio di prova Telegram" and azione == "press":
                 self.ponte("tg_prova")
+            elif dominio == "button" and nome == "Invia riepilogo Telegram" and azione == "press":
+                self.ponte("tg_riepilogo")
             elif dominio == "switch" and nome == "Comandi da Telegram":
                 if azione not in ("turn_on", "turn_off", "toggle"):
                     return 404
